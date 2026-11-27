@@ -93,6 +93,7 @@ def _insert_sentinel_columns(
     qzeros: torch.Tensor,
     scales: torch.Tensor,
     stripe_n: int,
+    reserved_columns: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expand logical AWQ tensors into physical stripes with sentinels.
 
@@ -102,7 +103,7 @@ def _insert_sentinel_columns(
     hidden_dim, packed_n = qweight.shape
     out_dim = scales.shape[1]
     groups = scales.shape[0]
-    real_n = stripe_n - 1
+    real_n = stripe_n - reserved_columns
     stripes = (out_dim + real_n - 1) // real_n
     physical_n = stripes * stripe_n
     source_w = _unpack_awq(qweight, out_dim)
@@ -125,9 +126,10 @@ def _insert_sentinel_columns(
         physical_z[:, physical_begin:physical_begin + count] = source_z[:, logical_begin:logical_end]
         physical_s[:, physical_begin:physical_begin + count] = scales[:, logical_begin:logical_end]
         # Exact dequantization: (q - zero) * scale = (1 - 0) * 1 = 1.
-        sentinel = physical_begin + real_n
-        physical_w[:, sentinel] = 1
-        physical_s[:, sentinel] = 1
+        if reserved_columns == 1:
+            sentinel = physical_begin + real_n
+            physical_w[:, sentinel] = 1
+            physical_s[:, sentinel] = 1
     return physical_w, physical_z, physical_s
 
 
@@ -235,6 +237,7 @@ def pack_awq_sentinel_fragment(
     scales: torch.Tensor,
     *,
     stripe_n: int = 64,
+    reserved_columns: int = 1,
 ) -> MarlinSentinelWmmaPack:
     """Pack W4 values in the exact per-lane order consumed by decode MMA.
 
@@ -255,7 +258,7 @@ def pack_awq_sentinel_fragment(
     if hidden_dim % 64 or packed_n * 8 != out_dim or qzeros.shape != (groups, packed_n):
         raise ValueError("fragment packing requires K divisible by 64 and consistent AWQ shapes")
     physical_w, physical_z, physical_s = _insert_sentinel_columns(
-        qweight, qzeros, scales, stripe_n
+        qweight, qzeros, scales, stripe_n, reserved_columns
     )
     physical_n = physical_w.shape[1]
     stripes = physical_n // stripe_n
@@ -293,5 +296,5 @@ def pack_awq_sentinel_fragment(
         logical_out_dim=out_dim,
         physical_out_dim=physical_n,
         stripe_n=stripe_n,
-        real_columns_per_stripe=stripe_n - 1,
+        real_columns_per_stripe=stripe_n - reserved_columns,
     )

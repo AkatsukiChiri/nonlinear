@@ -315,11 +315,15 @@ def test_single_kernel_wmma_matches_awq_rmsnorm_reference(
     torch.testing.assert_close(actual.float(), expected, atol=2e-1, rtol=3e-2)
 
 
-def test_decode_layer_keeps_the_single_kernel_contract() -> None:
+@pytest.mark.parametrize("dynamic_batch", [None, *range(1, 9)])
+@pytest.mark.parametrize("split_k", [0, 1])
+def test_decode_layer_keeps_the_single_kernel_contract(
+    dynamic_batch: int | None, split_k: int
+) -> None:
     if not torch.cuda.is_available():
         return
     torch.manual_seed(17)
-    batch, hidden_dim, out_dim = 4, 128, 200
+    batch, hidden_dim, out_dim = dynamic_batch or 4, 128, 200
     qweight_values = torch.randint(
         0, 16, (hidden_dim, out_dim), device="cuda", dtype=torch.uint8
     )
@@ -329,8 +333,11 @@ def test_decode_layer_keeps_the_single_kernel_contract() -> None:
     scales = torch.rand(1, out_dim, device="cuda", dtype=torch.float16) / 16
     gamma = torch.rand(hidden_dim, device="cuda", dtype=torch.float16)
     layer = FusedRMSNormLinearW4A16Marlin(
-        _pack_awq(qweight_values), _pack_awq(qzero_values), scales, gamma, 1e-5
+        _pack_awq(qweight_values), _pack_awq(qzero_values), scales, gamma, 1e-5,
+        dynamic_batch=dynamic_batch, split_k=split_k,
     )
+    if dynamic_batch is not None and split_k == 1:
+        assert layer.workspace.numel() == layer.locks.numel() == 0
     x = torch.randn(batch, 1, hidden_dim, device="cuda", dtype=torch.float16) / 4
     actual = layer(x)
     torch.cuda.synchronize()
@@ -341,24 +348,38 @@ def test_decode_layer_keeps_the_single_kernel_contract() -> None:
     torch.testing.assert_close(actual[:, 0].float(), expected, atol=2e-1, rtol=3e-2)
 
 
-def test_decode_layer_reuses_workspace_and_resets_locks() -> None:
+@pytest.mark.parametrize(
+    "dynamic_batch,split_k,hidden_dim", [(None, 0, 128), (4, 0, 128), (4, 16, 1024)]
+)
+@pytest.mark.parametrize("out_dim", [200, 1040])
+def test_decode_layer_reuses_workspace_and_resets_locks(
+    dynamic_batch: int | None,
+    split_k: int,
+    hidden_dim: int,
+    out_dim: int,
+) -> None:
     """Back-to-back decode calls must not inherit a completed split counter."""
     if not torch.cuda.is_available():
         return
     torch.manual_seed(23)
-    hidden_dim, out_dim = 128, 200
+    groups = hidden_dim // 128
     values = torch.randint(0, 16, (hidden_dim, out_dim), device="cuda", dtype=torch.uint8)
-    zeros = torch.randint(0, 16, (1, out_dim), device="cuda", dtype=torch.uint8)
-    scales = torch.rand(1, out_dim, device="cuda", dtype=torch.float16) / 16
+    zeros = torch.randint(0, 16, (groups, out_dim), device="cuda", dtype=torch.uint8)
+    scales = torch.rand(groups, out_dim, device="cuda", dtype=torch.float16) / 16
     gamma = torch.rand(hidden_dim, device="cuda", dtype=torch.float16)
     layer = FusedRMSNormLinearW4A16Marlin(
-        _pack_awq(values), _pack_awq(zeros), scales, gamma, 1e-5
+        _pack_awq(values), _pack_awq(zeros), scales, gamma, 1e-5,
+        dynamic_batch=dynamic_batch, split_k=split_k,
     )
     workspace_ptr = layer.workspace.data_ptr()
     locks_ptr = layer.locks.data_ptr()
-    dequantized = (values.float() - zeros.float()) * scales.float()
-    for _ in range(2):
-        x = torch.randn(4, 1, hidden_dim, device="cuda", dtype=torch.float16)
+    dequantized = (
+        (values.float().reshape(groups, 128, out_dim) - zeros[:, None].float())
+        * scales[:, None].float()
+    ).reshape(hidden_dim, out_dim)
+    for offset in range(2):
+        storage = torch.randn(4 * hidden_dim + 1, device="cuda", dtype=torch.float16)
+        x = storage[offset:offset + 4 * hidden_dim].view(4, 1, hidden_dim)
         actual = layer(x)
         expected = (x[:, 0].float() * gamma.float()) @ dequantized
         expected *= torch.rsqrt(
@@ -371,3 +392,157 @@ def test_decode_layer_reuses_workspace_and_resets_locks() -> None:
     assert layer.workspace.data_ptr() == workspace_ptr
     assert layer.locks.data_ptr() == locks_ptr
     assert torch.count_nonzero(layer.locks).item() == 0
+
+
+@pytest.mark.parametrize(
+    "out_dim,batch,expected_splits", [(6144, 2, 4), (12288, 2, 8), (12288, 3, 16)]
+)
+def test_dynamic_decode_auto_split_matches_explicit_schedule(
+    out_dim: int, batch: int, expected_splits: int
+) -> None:
+    if not torch.cuda.is_available():
+        return
+    torch.manual_seed(29)
+    hidden_dim = 4096
+    packed_weight = torch.randint(
+        0, 2**31, (hidden_dim, out_dim // 8), device="cuda", dtype=torch.int32
+    )
+    packed_zeros = torch.zeros(
+        (hidden_dim // 128, out_dim // 8), device="cuda", dtype=torch.int32
+    )
+    scales = torch.full(
+        (hidden_dim // 128, out_dim), 1 / 32, device="cuda", dtype=torch.float16
+    )
+    gamma = torch.ones(hidden_dim, device="cuda", dtype=torch.float16)
+    x = torch.randn(batch, 1, hidden_dim, device="cuda", dtype=torch.float16)
+    auto, explicit = (
+        FusedRMSNormLinearW4A16Marlin(
+            packed_weight, packed_zeros, scales, gamma, 1e-5,
+            stripe_n=128, dynamic_batch=batch, split_k=split_count,
+        )
+        for split_count in (0, expected_splits)
+    )
+    torch.testing.assert_close(auto(x), explicit(x), atol=0, rtol=0)
+    if expected_splits == 16:
+        saved = auto.state_dict()
+        old_workspace = auto.workspace[:8].clone()
+        saved["workspace"] = old_workspace
+        auto.load_state_dict(saved)
+        assert auto.workspace.shape[0] == 16
+        torch.testing.assert_close(auto(x), explicit(x), atol=0, rtol=0)
+
+        def run_with_old_workspace(split_k: int) -> torch.Tensor:
+            return w4a16_marlin_sentinel_wmma(
+                x, gamma, auto.qweight, auto.zeros, auto.scales, out_dim, 1e-5,
+                workspace=old_workspace, locks=auto.locks, stripe_n=128,
+                dynamic_b=True, split_k=split_k,
+            )
+
+        torch.testing.assert_close(
+            run_with_old_workspace(0), run_with_old_workspace(8), atol=0, rtol=0
+        )
+
+
+@pytest.mark.parametrize(
+    "batch,hidden_dim,out_dim,stripe_n,split_k",
+    [
+        (4, 256, 22016, 128, 1),
+        (1, 4096, 6144, 64, 4),
+        (2, 4096, 6144, 64, 4),
+        (3, 4096, 6144, 64, 4),
+        (4, 4096, 6144, 64, 4),
+        (4, 4096, 6144, 128, 16),
+        (1, 4096, 12288, 128, 8),
+        (3, 4096, 12288, 128, 16),
+        (4, 4096, 22016, 128, 8),
+        (1, 4096, 28672, 128, 8),
+        (2, 4096, 28672, 128, 8),
+    ],
+)
+def test_dynamic_decode_specialized_schedule(
+    batch: int, hidden_dim: int, out_dim: int, stripe_n: int, split_k: int
+) -> None:
+    if not torch.cuda.is_available():
+        return
+    torch.manual_seed(31)
+    groups = hidden_dim // 128
+    quantized = torch.randint(
+        0, 16, (hidden_dim, out_dim), device="cuda", dtype=torch.uint8
+    )
+    qzeros = torch.randint(
+        0, 16, (groups, out_dim), device="cuda", dtype=torch.uint8
+    )
+    scales = torch.rand(groups, out_dim, device="cuda", dtype=torch.float16) / 256
+    gamma = torch.rand(hidden_dim, device="cuda", dtype=torch.float16)
+    x = torch.randn(batch, 1, hidden_dim, device="cuda", dtype=torch.float16)
+    layer = FusedRMSNormLinearW4A16Marlin(
+        _pack_awq(quantized), _pack_awq(qzeros), scales, gamma, 1e-5,
+        stripe_n=stripe_n, dynamic_batch=batch, split_k=split_k,
+    )
+    weights = (
+        (quantized.reshape(groups, 128, out_dim).float() - qzeros[:, None].float())
+        * scales[:, None].float()
+    ).reshape(hidden_dim, out_dim)
+    inputs = x[:, 0].float()
+    expected = (inputs * gamma.float()) @ weights
+    expected *= torch.rsqrt(inputs.square().mean(dim=-1, keepdim=True) + 1e-5)
+    actual = w4a16_marlin_sentinel_wmma(
+        x, gamma, layer.qweight, layer.zeros, layer.scales, out_dim, 1e-5,
+        stripe_n=stripe_n, dynamic_b=True, split_k=split_k,
+    )
+    torch.testing.assert_close(actual, layer(x), atol=0, rtol=0)
+    torch.testing.assert_close(actual[:, 0].float(), expected, atol=1e-3, rtol=1e-3)
+    with torch.inference_mode():
+        inference_output = layer(x)
+        next_output = layer(x)
+        flat_output = layer(x[:, 0])
+    assert inference_output.is_inference()
+    assert inference_output.data_ptr() != next_output.data_ptr()
+    torch.testing.assert_close(inference_output, actual, atol=0, rtol=0)
+    torch.testing.assert_close(flat_output, actual[:, 0], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch,k,n,stripe,split", [
+    (1, 256, 144, 32, 2),
+    (2, 256, 144, 128, 1),
+    (3, 4096, 6144, 64, 4),
+    (4, 4096, 6144, 128, 16),
+])
+def test_dynamic_decode_fuses_residual(
+    batch: int, k: int, n: int, stripe: int, split: int
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(89)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.float16) / (8 * k**0.5)
+    qweight, qzeros, scales = quantize_weight_to_awq_groupwise(weight)
+    gamma = torch.rand(k, device="cuda", dtype=torch.float16)
+    x = torch.randn(batch, 1, k, device="cuda", dtype=torch.float16)
+    if stripe == 32:
+        # A contiguous view can have a two-byte offset, forcing scalar loads.
+        storage = torch.randn(x.numel() + 1, device=x.device, dtype=x.dtype)
+        residual = storage[1:].view_as(x)
+    else:
+        residual = torch.randn_like(x)
+    original_x, original_residual = x.clone(), residual.clone()
+    layer = FusedRMSNormLinearW4A16Marlin(
+        qweight, qzeros, scales, gamma, 1e-5, stripe_n=stripe,
+        dynamic_batch=batch, split_k=split,
+    )
+    z = x + residual
+    dequantized = (
+        (_unpack_awq(qweight, n).reshape(-1, 128, n).float()
+         - _unpack_awq(qzeros, n)[:, None].float()) * scales[:, None].float()
+    ).reshape(k, n)
+    normalized = z.float() * torch.rsqrt(z.float().square().mean(-1, True) + 1e-5)
+    expected = (normalized * gamma.float()) @ dequantized
+    with torch.inference_mode():
+        y, updated = layer(x, residual)
+        flat_y, flat_updated = layer(x[:, 0], residual[:, 0])
+    torch.testing.assert_close(x, original_x, atol=0, rtol=0)
+    torch.testing.assert_close(residual, original_residual, atol=0, rtol=0)
+    torch.testing.assert_close(updated, z, atol=0, rtol=0)
+    torch.testing.assert_close(flat_updated, z[:, 0], atol=0, rtol=0)
+    torch.testing.assert_close(y.float(), expected, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(flat_y, y[:, 0], atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(y, layer(z), atol=1e-3, rtol=1e-3)

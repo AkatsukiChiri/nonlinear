@@ -1,0 +1,4 @@
+57fd56e168abc183d0688d160ce84d92f47ddd4eb0184cf594faea05de9079eb  llama2-7b-hf/config.json
+091fdb60b8ee3713df38fd6f9849c3aa82d7eeeb5f6d224a77139543b1db8652  llama2-7b-hf/model.safetensors.index.json
+fbbacdf72b0a1e04d2a22cb4ece39c5be3f5eee12a206f6eb8c1502063d36b55  Meta-Llama-3.1-8B-Instruct-AWQ-INT4/config.json
+57f0786ae70f875d7d4b12b308f078f7e443478c6d60544bbbe311de3bd4ce8a  Meta-Llama-3.1-8B-Instruct-AWQ-INT4/model.safetensors.index.json

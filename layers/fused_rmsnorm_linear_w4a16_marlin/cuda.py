@@ -41,8 +41,12 @@ def w4a16_marlin_sentinel_wmma(
     workspace: torch.Tensor | None = None,
     locks: torch.Tensor | None = None,
     stripe_n: int = 32,
-) -> torch.Tensor:
-    """Fused RMSNorm + W4 Tensor Core decode for `[Batch, HiddenDim]`."""
+    *,
+    dynamic_b: bool = False,
+    split_k: int = 0,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Decode `[Batch, HiddenDim]` or `[Batch, 1, HiddenDim]` without input views."""
     return _load_extension().w4a16_marlin_sentinel_wmma(
         input,
         gamma,
@@ -55,4 +59,7 @@ def w4a16_marlin_sentinel_wmma(
         bias,
         workspace,
         locks,
+        dynamic_b,
+        split_k,
+        residual,
     )
