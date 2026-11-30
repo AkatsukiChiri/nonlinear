@@ -246,8 +246,8 @@ def pack_awq_sentinel_fragment(
     four K values are stored as one 16-bit record in the order ``q0,q2,q1,q3``;
     the CUDA path expands that record directly into the Marlin LOP3 format.
     """
-    if stripe_n not in (32, 64, 128):
-        raise ValueError("the fragment decode kernel supports N=32, 64, or 128")
+    if stripe_n not in (32, 64, 128, 256):
+        raise ValueError("the fragment decode kernel supports N=32, 64, 128, or 256")
     if qweight.dtype != torch.int32 or qzeros.dtype != torch.int32:
         raise TypeError("AWQ qweight and qzeros must be int32")
     if scales.dtype != torch.float16:

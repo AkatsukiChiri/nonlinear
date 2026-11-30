@@ -6,6 +6,7 @@
 
 [优化回顾与最终 eager 测试](benchmark/fused_rmsnorm_linear_w4a16_marlin/OPTIMIZATION_REPORT.md) 记录两种模型、BS 1–4 的逐层结果与复现配置。
 [当前实现说明](benchmark/fused_rmsnorm_linear_w4a16_marlin/CURRENT_STATUS.md)和[可复现快照](benchmark/fused_rmsnorm_linear_w4a16_marlin/snapshots/2026-11-27/README.md)提供源码标识、环境、命令及原始 CSV。
+[固定 BS 的 Llama 3.1 端到端验证](benchmark/fused_rmsnorm_linear_w4a16_marlin/e2e-evidence/README.md)记录真实激活误差、生成、WikiText-2 质量和完整模型延迟。
 
 ## 环境搭建
 

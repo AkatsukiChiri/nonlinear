@@ -1,0 +1,14 @@
+ddbc108a8f5a3d1600921890e9b750eaa7f56c3b
+Python 3.10.18
+torch 2.6.0+cu124
+vllm 0.8.5
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2024 NVIDIA Corporation
+Built on Tue_Feb_27_16:19:38_PST_2024
+Cuda compilation tools, release 12.4, V12.4.99
+Build cuda_12.4.r12.4/compiler.33961263_0
+f406b4c597b5694b60a5522785487b1ec1337cc394470357d8f2a5e047382f1b  kernels/fused_rmsnorm_linear_w4a16_marlin/binding.cpp
+3e2a32dd46babc3199e3ef15cd6c90febd729b009c321631956e7b160122d2c4  kernels/fused_rmsnorm_linear_w4a16_marlin/kernel.cu
+7f012c4945b2db361d8e40ce48bc420f3760e2acad5a2ae12b2b6d2b6bbb4ea3  layers/fused_rmsnorm_linear_w4a16_marlin/layernorm.py
+7cbeb844b58e4e43605034d06c009996dd56aa5cd681cbcc3211189fb179676b  layers/fused_rmsnorm_linear_w4a16_marlin/packing.py
+59a80a0f49c49fd24b430495f3df8679c3a1925260437808c535ce514eca57d6  benchmark/fused_rmsnorm_linear_w4a16_marlin/bench_layernorm.py

@@ -45,6 +45,9 @@ def w4a16_marlin_sentinel_wmma(
     dynamic_b: bool = False,
     split_k: int = 0,
     residual: torch.Tensor | None = None,
+    vector_stats: bool = False,
+    mean_correction: torch.Tensor | None = None,
+    affine_offset: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Decode `[Batch, HiddenDim]` or `[Batch, 1, HiddenDim]` without input views."""
     return _load_extension().w4a16_marlin_sentinel_wmma(
@@ -62,4 +65,7 @@ def w4a16_marlin_sentinel_wmma(
         dynamic_b,
         split_k,
         residual,
+        vector_stats,
+        mean_correction,
+        affine_offset,
     )

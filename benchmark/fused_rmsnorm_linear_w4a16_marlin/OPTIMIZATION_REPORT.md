@@ -141,3 +141,7 @@ RTX 3090，关闭 CUDA Graph。每个配置对三条路径各采 36 个样本，
 
 三步融合在 512/512 个配置中快于外置 Add。
 
+
+[补充证据：RMSNorm 边界误差与统计量消融](rmsnorm-evidence/README.md)
+
+[LayerNorm 参考、统计列实现和性能证据](layernorm-evidence/README.md)

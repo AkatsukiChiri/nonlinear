@@ -9,7 +9,7 @@ from .cuda import w4a16_marlin_sentinel_wmma
 from .packing import pack_awq_sentinel_fragment
 
 
-class FusedRMSNormLinearW4A16Marlin(nn.Module):
+class _FusedNormLinearW4A16Marlin(nn.Module):
     """Single-kernel decode projection for flat or one-token batch inputs.
 
     The class performs all layout expansion at model load.  Its forward pass
@@ -29,6 +29,8 @@ class FusedRMSNormLinearW4A16Marlin(nn.Module):
         *,
         dynamic_batch: int | None = None,
         split_k: int = 0,
+        _extra_statistics_columns: int = 0,
+        _full_width_split_stats: bool = False,
     ) -> None:
         super().__init__()
         if qweight.ndim != 2 or qzeros.ndim != 2 or scales.ndim != 2:
@@ -47,11 +49,16 @@ class FusedRMSNormLinearW4A16Marlin(nn.Module):
             raise ValueError("weights and gamma must be CUDA tensors")
         if dynamic_batch is not None and not 1 <= dynamic_batch <= 8:
             raise ValueError("dynamic_batch must be in [1, 8]")
+        if stripe_n == 256 and _extra_statistics_columns == 0:
+            raise ValueError("N256 is available only for LayerNorm")
         self.dynamic_batch = dynamic_batch
         self.split_k = split_k
+        reserved_columns = (
+            0 if _full_width_split_stats else (dynamic_batch or 1) + _extra_statistics_columns
+        )
         packed = pack_awq_sentinel_fragment(
             qweight, qzeros, scales, stripe_n=stripe_n,
-            reserved_columns=dynamic_batch or 1,
+            reserved_columns=reserved_columns,
         )
         self.register_buffer("qweight", packed.qweight)
         self.register_buffer("zeros", packed.zeros)
@@ -63,9 +70,12 @@ class FusedRMSNormLinearW4A16Marlin(nn.Module):
                 16 if dynamic_batch == 3 and hidden_dim == 4096
                 and out_dim == 12288 and stripe_n == 128 else 8
             )
+            partial_width = packed.physical_out_dim
+            if _full_width_split_stats:
+                partial_width += 2 * (packed.physical_out_dim // packed.stripe_n)
             workspace_shape = (
                 (0,) if direct_output
-                else (split_k or auto_splits, dynamic_batch, packed.physical_out_dim)
+                else (split_k or auto_splits, dynamic_batch, partial_width)
             )
         self.register_buffer(
             "workspace",
@@ -119,15 +129,11 @@ class FusedRMSNormLinearW4A16Marlin(nn.Module):
             unexpected_keys, error_msgs,
         )
 
-    def forward(
-        self, x: torch.Tensor, residual: torch.Tensor | None = None,
+    def _project(
+        self, x: torch.Tensor, residual: torch.Tensor | None, vector_stats: bool,
+        mean_correction: torch.Tensor | None = None,
+        affine_offset: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Project FP16 decode activations, optionally returning the residual sum.
-
-        With residual, both inputs have shape [Batch, HiddenDim] or
-        [Batch, 1, HiddenDim]. Returns (projected, updated_residual) without
-        mutating either input. Residual fusion requires dynamic B.
-        """
         shape = x.shape
         if not (
             (len(shape) == 2 and shape[1] == self.hidden_dim)
@@ -159,8 +165,27 @@ class FusedRMSNormLinearW4A16Marlin(nn.Module):
                 dynamic_b=dynamic_batch is not None,
                 split_k=self.split_k,
                 residual=residual,
+                vector_stats=vector_stats,
+                mean_correction=mean_correction,
+                affine_offset=affine_offset,
             )
         except RuntimeError as error:
             if not x.is_cuda or x.dtype != torch.float16 or not x.is_contiguous():
                 raise TypeError("x must be contiguous CUDA float16") from error
             raise
+
+
+class FusedRMSNormLinearW4A16Marlin(_FusedNormLinearW4A16Marlin):
+    """Single-kernel RMSNorm and W4A16 decode projection."""
+
+    def forward(
+        self, x: torch.Tensor, residual: torch.Tensor | None = None, *,
+        vector_stats: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Project FP16 decode activations, optionally returning the residual sum.
+
+        With residual, both inputs have shape [Batch, HiddenDim] or
+        [Batch, 1, HiddenDim]. Returns (projected, updated_residual) without
+        mutating either input. Residual fusion requires dynamic B.
+        """
+        return self._project(x, residual, vector_stats)

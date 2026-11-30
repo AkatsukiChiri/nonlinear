@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -546,3 +547,76 @@ def test_dynamic_decode_fuses_residual(
     torch.testing.assert_close(y.float(), expected, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(flat_y, y[:, 0], atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(y, layer(z), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("vector_stats", [False, True])
+@pytest.mark.parametrize("split_k", [1, 2])
+@pytest.mark.parametrize("case", [
+    "zero", "subnormal", "large", "unusual_gamma", "nonfinite_gamma",
+    "residual_cancellation",
+    pytest.param("half_intermediate_overflow", marks=pytest.mark.xfail(
+        reason="FP16 x*gamma overflows before RMS scaling", strict=True,
+    )),
+])
+def test_rmsnorm_edge_cases(
+    case: str, split_k: int, vector_stats: bool,
+    record_property: Callable[[str, int | float], None],
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    k = 256
+    x = torch.linspace(-1, 1, k, device="cuda", dtype=torch.float16).repeat(2, 1)
+    gamma = torch.ones_like(x[0])
+    residual = None
+    if case == "zero":
+        x.zero_()
+    elif case == "subnormal":
+        x.mul_(2**-20)
+    elif case == "large":
+        x.mul_(32768)
+    elif case == "unusual_gamma":
+        gamma = torch.linspace(-32, 32, k, device=x.device, dtype=x.dtype)
+        gamma[::3] = 0
+    elif case == "half_intermediate_overflow":
+        x.mul_(32768)
+        gamma.fill_(4)
+    elif case == "nonfinite_gamma":
+        gamma[0] = float("nan")
+        gamma[1] = float("inf")
+    else:
+        x.mul_(4096)
+        residual = -x
+        residual[:, ::16] += 2
+
+    # Exactly representable identity W4 projection exposes RMSNorm magnitudes.
+    weight = torch.eye(k, device=x.device, dtype=torch.uint8)
+    zeros = torch.zeros((2, k), device=x.device, dtype=torch.uint8)
+    scales = torch.ones((2, k), device=x.device, dtype=x.dtype)
+    layer = FusedRMSNormLinearW4A16Marlin(
+        _pack_awq(weight), _pack_awq(zeros), scales, gamma, 1e-5,
+        stripe_n=32, dynamic_batch=2, split_k=split_k,
+    )
+    z = x if residual is None else x + residual
+    normalized = z.double() * torch.rsqrt(z.double().square().mean(-1, True) + 1e-5)
+    expected = (normalized * gamma.double()) @ weight.double()
+    with torch.inference_mode():
+        result = layer(x, residual, vector_stats=vector_stats)
+    if residual is None:
+        actual = result
+    else:
+        actual, updated = result
+        torch.testing.assert_close(updated, z, atol=0, rtol=0)
+    finite_reference = torch.isfinite(expected)
+    common_finite = finite_reference & torch.isfinite(actual)
+    record_property("nonfinite_output", (~torch.isfinite(actual)).sum().item())
+    record_property("nonfinite_reference", (~finite_reference).sum().item())
+    if common_finite.any():
+        delta = (actual.double() - expected).abs()
+        record_property("max_abs", delta[common_finite].max().item())
+        relative = common_finite & (expected.abs() >= 1e-8)
+        record_property("relative_count", relative.sum().item())
+        if relative.any():
+            record_property("max_rel", (delta[relative] / expected[relative].abs()).max().item())
+    torch.testing.assert_close(
+        actual.double(), expected, atol=1e-3, rtol=1e-3, equal_nan=True,
+    )
