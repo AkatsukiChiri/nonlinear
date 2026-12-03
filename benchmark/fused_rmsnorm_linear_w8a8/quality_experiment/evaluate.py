@@ -15,7 +15,13 @@ import torch.nn.functional as F
 
 from benchmark.fused_rmsnorm_linear_w4a16_marlin.bench_llama_e2e import LogitRecorder
 from benchmark.fused_rmsnorm_linear_w8a8.bench_llama_e2e import run_vllm
-from layers.fused_rmsnorm_linear_w8a8 import quantize_w8a8
+from layers.fused_rmsnorm_linear_w8a8 import (
+    CompactW8A8Weight,
+    fused_w8a8_prequantized,
+    make_workspace,
+    pack_w8a8_weight,
+    quantize_w8a8,
+)
 from models.fused_rmsnorm_linear_w8a8.llama_decode import (
     FusedProjection,
     ProjectionCall,
@@ -58,6 +64,40 @@ def prepare_reference(projection: FusedProjection) -> ProjectionCall:
     return forward
 
 
+def prepare_integer_control(projection: FusedProjection, batch: int) -> ProjectionCall:
+    """Keep the explicit add and quantizer, then use integer MMA and scale recovery."""
+    codes = projection.reference_codes
+    if codes is None:
+        raise RuntimeError("The control requires the original folded INT8 codes")
+    weight = projection.weight
+    if isinstance(weight, CompactW8A8Weight):
+        weight = pack_w8a8_weight(codes)
+    example = codes[:batch]
+    workspace = make_workspace(example, weight, projection.splits) if projection.splits > 1 else None
+
+    def forward(
+        x: torch.Tensor, *, residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        summed = x if residual is None else x + residual
+        qx, sx = online_codes(summed)
+        output = fused_w8a8_prequantized(
+            qx, weight, projection.scales, sx.flatten(), output_dtype=x.dtype,
+            eps=projection.eps, split_k=projection.splits, workspace=workspace,
+        )
+        return output if residual is None else (output, summed)
+
+    return forward
+
+
+def half_ulp_distance(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Count representable FP16 steps between finite values, treating signed zeros as equal."""
+    def ordered(x: torch.Tensor) -> torch.Tensor:
+        bits = x.contiguous().view(torch.int16).int()
+        return torch.where(bits < 0, -32768 - bits, bits)
+
+    return (ordered(left) - ordered(right)).abs()
+
+
 def audit_projection(
     projection: FusedProjection, batch: int, key: str, rows: dict[str, Any],
     fused_inputs: dict[str, torch.Tensor],
@@ -88,8 +128,15 @@ def audit_projection(
         padded = F.pad(q, (0, 0, 0, 17 - batch))
         expected_dots = torch._int_mm(padded, codes.T)[:batch]
         expected_squares = q.int().square().sum(dim=-1)
+        # Independent high-precision evaluation using the exact integer statistics.
+        denom = (expected_squares.double()[:, None] / codes.size(1)
+                 + projection.eps / scale.double().square()).sqrt()
+        oracle = (expected_dots.double() / denom * projection.scales.double()).half()
         output_error = actual.float() - expected.float()
         input_error = fused_inputs[key].float() - summed.float()
+        ulps = half_ulp_distance(actual, expected)
+        fused_ulps = half_ulp_distance(actual, oracle)
+        explicit_ulps = half_ulp_distance(expected, oracle)
         rows[key] = {
             "activation_code_mismatches": (q != cuda_q).sum().item(),
             "activation_scale_mismatches": (scale.flatten() != cuda_scale).sum().item(),
@@ -99,6 +146,12 @@ def audit_projection(
             "same_input_output_rmse": output_error.square().mean().sqrt().item(),
             "same_input_output_elements": output_error.numel(),
             "same_input_output_unequal": (actual != expected).sum().item(),
+            "same_input_output_max_ulp": ulps.amax().item(),
+            "same_input_output_gt_one_ulp": (ulps > 1).sum().item(),
+            "fused_vs_fp64_max_ulp": fused_ulps.amax().item(),
+            "fused_vs_fp64_gt_one_ulp": (fused_ulps > 1).sum().item(),
+            "explicit_vs_fp64_max_ulp": explicit_ulps.amax().item(),
+            "explicit_vs_fp64_gt_one_ulp": (explicit_ulps > 1).sum().item(),
             "propagated_input_max_abs": input_error.abs().amax().item(),
             "propagated_input_rmse": input_error.square().mean().sqrt().item(),
         }
@@ -162,6 +215,10 @@ def main() -> None:
     parser.add_argument("--prompt-length", type=int, default=128)
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--audit", action="store_true", help="check projections at first decode")
+    parser.add_argument(
+        "--rounding-control", action="store_true",
+        help="also run explicit quantization followed by the integer projection path",
+    )
     args = parser.parse_args()
     if args.output.exists() or min(args.groups, args.prompt_length) < 1 or args.tokens < 2:
         parser.error("Require unused output, positive groups/prompt and at least two target tokens")
@@ -195,17 +252,29 @@ def main() -> None:
                          for qkv, gate in adapter.projections],
     }
     audit: dict[str, Any] = {}
+    fused_inputs: dict[str, torch.Tensor] = {}
     if args.audit:
-        fused_inputs: dict[str, torch.Tensor] = {}
         overrides = {"fused": [], "explicit_qdq": []}
         for i, (qkv, gate) in enumerate(adapter.projections):
             fused_qkv, ref_qkv = audit_projection(qkv, args.batch, f"{i}.qkv", audit, fused_inputs)
             fused_gate, ref_gate = audit_projection(gate, args.batch, f"{i}.gate_up", audit, fused_inputs)
             overrides["fused"].append((fused_qkv, fused_gate))
             overrides["explicit_qdq"].append((ref_qkv, ref_gate))
+    modes, pairs = MODES, PAIRS
+    if args.rounding_control:
+        overrides["explicit_int8_control"] = [
+            (prepare_integer_control(qkv, args.batch), prepare_integer_control(gate, args.batch))
+            for qkv, gate in adapter.projections
+        ]
+        modes = (*modes, "explicit_int8_control")
+        pairs = (*pairs, ("fused", "explicit_int8_control"))
     groups = []
-    totals: dict[str, list[float]] = {mode: [] for mode in MODES}
+    audit_groups = []
+    totals: dict[str, list[float]] = {mode: [] for mode in modes}
     for group in range(args.groups):
+        if args.audit and args.rounding_control:
+            audit.clear()
+            fused_inputs.clear()
         group_offsets = offsets[group * args.batch:(group + 1) * args.batch]
         windows = [token_ids[i:i + window_size] for i in group_offsets]
         prompts = [window[:args.prompt_length] for window in windows]
@@ -214,7 +283,7 @@ def main() -> None:
         outputs = {}
         scores = {}
         first_logits = None
-        for mode in MODES:
+        for mode in modes:
             adapter.set_enabled(
                 mode != "native_vllm", args.batch,
                 projections=overrides.get(mode),
@@ -232,23 +301,32 @@ def main() -> None:
             scores[mode] = nll.reshape(args.batch, -1).tolist()
             totals[mode].extend(nll.tolist())
             outputs[mode] = logits
-        groups.append({
+        group_report = {
             "window_offsets": group_offsets,
             "nll_by_window": scores,
             "pairs": {
                 f"{left}_vs_{right}": compare(outputs[left], outputs[right])
-                for left, right in PAIRS
+                for left, right in pairs
             },
-        })
+        }
+        if args.rounding_control:
+            group_report["integer_control_logits_bitwise_equal"] = torch.equal(
+                outputs["fused"].view(torch.int32), outputs["explicit_int8_control"].view(torch.int32)
+            )
+            if args.audit:
+                if len(audit) != 2 * len(adapter.layers):
+                    raise RuntimeError("Did not audit every decode projection")
+                audit_groups.append(audit.copy())
+        groups.append(group_report)
         print(f"Scored group {group + 1}/{args.groups}", flush=True)
     adapter.set_enabled(False, 0)
 
     metrics = {mode: {"nll": math.fsum(scores) / len(scores)} for mode, scores in totals.items()}
-    for mode in MODES:
+    for mode in modes:
         metrics[mode]["ppl"] = math.exp(metrics[mode]["nll"])
-    pair_keys = [f"{left}_vs_{right}" for left, right in PAIRS]
+    pair_keys = [f"{left}_vs_{right}" for left, right in pairs]
     comparisons = {pair: summarize_pair(groups, pair) for pair in pair_keys}
-    for (left, right), pair in zip(PAIRS, pair_keys):
+    for (left, right), pair in zip(pairs, pair_keys):
         comparisons[pair]["delta_nll"] = metrics[left]["nll"] - metrics[right]["nll"]
         comparisons[pair]["delta_ppl"] = metrics[left]["ppl"] - metrics[right]["ppl"]
     report = {
@@ -265,7 +343,9 @@ def main() -> None:
         "cuda_graph": False, "reference_tf32": torch.backends.cuda.matmul.allow_tf32,
         "metrics": metrics, "comparisons": comparisons, "groups": groups,
     }
-    if args.audit:
+    if args.audit and args.rounding_control:
+        report["same_input_projection_audit_by_group"] = audit_groups
+    elif args.audit:
         if len(audit) != 2 * len(adapter.layers):
             raise RuntimeError("Did not audit every decode projection")
         report["same_input_projection_audit"] = audit
