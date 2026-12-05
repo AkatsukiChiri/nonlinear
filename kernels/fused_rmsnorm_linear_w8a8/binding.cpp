@@ -57,7 +57,8 @@ std::vector<at::Tensor> fused_w8a8(
     const c10::optional<at::Tensor>& supplied_counters, bool return_integer,
     c10::optional<at::ScalarType> output_dtype,
     const c10::optional<at::Tensor>& weight_offsets, int64_t compact_width,
-    const c10::optional<at::Tensor>& residual) {
+    const c10::optional<at::Tensor>& residual,
+    const c10::optional<at::Tensor>& weight_sums) {
   check_decode_shape(input);
   const bool prequantized = input.scalar_type() == at::kChar;
   const auto dtype = output_dtype.value_or(input.scalar_type());
@@ -111,6 +112,15 @@ std::vector<at::Tensor> fused_w8a8(
   const int64_t n = weight_offsets ? compact_width : weight.size(packed ? 2 : 0);
   TORCH_CHECK(n <= (std::numeric_limits<int>::max() - kW8OutputTile) / m,
               "output dimensions exceed the supported indexing range");
+  if (weight_sums) {
+    TORCH_CHECK(packed && !prequantized && !weight_offsets && !activation_scale,
+                "LayerNorm W8A8 requires packed weights and online activation quantization");
+    TORCH_CHECK(splits == 1 || (supplied_partial && supplied_counters),
+                "LayerNorm split-K requires preallocated workspace");
+    check_tensor(*weight_sums, input, "LayerNorm weight sums");
+    TORCH_CHECK(weight_sums->scalar_type() == at::kInt && weight_sums->numel() == n,
+                "expected one INT32 sum of weight codes per output");
+  }
   check_tensor(weight_scale, input, "weight_scale");
   TORCH_CHECK(weight_scale.scalar_type() == at::kFloat &&
               (weight_scale.numel() == 1 || weight_scale.numel() == n),
@@ -132,7 +142,10 @@ std::vector<at::Tensor> fused_w8a8(
   at::Tensor partial, counters;
   if (splits > 1) {
     const int64_t stripes = (n + kW8OutputTile - 1) / kW8OutputTile;
-    const std::vector<int64_t> shape{stripes, splits, m, kW8OutputTile + 1};
+    const int64_t partial_width = kW8OutputTile + (weight_sums ? 2 : 1);
+    TORCH_CHECK(stripes * splits * m * partial_width <= std::numeric_limits<int>::max(),
+                "workspace exceeds kernel indexing range");
+    const std::vector<int64_t> shape{stripes, splits, m, partial_width};
     if (supplied_partial) {
       partial = *supplied_partial;
       counters = *supplied_counters;
@@ -152,23 +165,33 @@ std::vector<at::Tensor> fused_w8a8(
   auto output = at::empty(output_shape, input.options().dtype(dtype));
   auto projection = return_integer ? at::empty({m, n}, options) : at::Tensor();
   auto squares = return_integer ? at::empty({m}, options) : at::Tensor();
+  auto sums = return_integer && weight_sums ? at::empty({m}, options) : at::Tensor();
   auto residual_out = residual ? at::empty_like(input) : at::Tensor();
   launch_fused_w8a8(input, weight, weight_scale, activation_scale.value_or(at::Tensor()),
                    bias.value_or(at::Tensor()), eps, splits, partial, counters,
                    output, projection, squares, weight_offsets.value_or(at::Tensor()),
-                   residual.value_or(at::Tensor()), residual_out);
-  if (residual) {
-    if (return_integer) return {output, residual_out, projection, squares};
-    return {output, residual_out};
+                   residual.value_or(at::Tensor()), residual_out,
+                   weight_sums.value_or(at::Tensor()), &sums);
+  std::vector<at::Tensor> result{output};
+  if (residual) result.push_back(residual_out);
+  if (return_integer) {
+    result.push_back(projection);
+    result.push_back(squares);
+    if (weight_sums) result.push_back(sums);
   }
-  if (return_integer) return {output, projection, squares};
-  return {output};
+  return result;
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-  module.def("fused_w8a8", &fused_w8a8);
+  namespace py = pybind11;
+  module.def("fused_w8a8", &fused_w8a8, py::arg("input"), py::arg("weight"),
+             py::arg("weight_scale"), py::arg("activation_scale"), py::arg("eps"),
+             py::arg("bias"), py::arg("splits"), py::arg("partial"),
+             py::arg("counters"), py::arg("return_integer"), py::arg("output_dtype"),
+             py::arg("weight_offsets"), py::arg("compact_width"), py::arg("residual"),
+             py::arg("weight_sums") = py::none());
   module.def("quantize_w8a8", &quantize_w8a8);
   module.attr("output_tile") = kW8OutputTile;
 }

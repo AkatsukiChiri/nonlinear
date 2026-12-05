@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include "launch.h"
+#include "../layernorm/quantized_epilogue.cuh"
 
 namespace {
 
@@ -98,13 +99,26 @@ __device__ unsigned quantize_nibble(float value, float scale, float inverse) {
   return code & 15;
 }
 
-template <typename T, bool kResidual, bool kFastQuant>
+__device__ int sum_nibbles(unsigned word) {
+  int result = 0;
+#pragma unroll
+  for (int shift = 0; shift < 32; shift += 4) {
+    const int nibble = (word >> shift) & 15;
+    result += (nibble ^ 8) - 8;
+  }
+  return result;
+}
+
+template <typename T, bool kResidual, bool kFastQuant, bool kLayerNorm>
 __global__ void fused_int4(
     const T* __restrict__ x, const T* __restrict__ residual,
     const uint2* __restrict__ weight, const float* __restrict__ weight_scale,
     int batch, int hidden, int width, int splits, bool per_channel, float eps,
     int* __restrict__ partial, int* __restrict__ counters, T* __restrict__ out,
-    T* __restrict__ summed, int* __restrict__ dots, int* __restrict__ squares) {
+    T* __restrict__ summed, int* __restrict__ dots, int* __restrict__ squares,
+    const int* __restrict__ weight_sums, const float* __restrict__ bias,
+    int* __restrict__ sums) {
+  constexpr int kStatsWidth = kPartialWidth + int(kLayerNorm);
   const int stripe = blockIdx.x;
   const int slice = blockIdx.y;
   const int first = stripe * kTileN;
@@ -115,7 +129,8 @@ __global__ void fused_int4(
   const int end = tiles * (slice + 1) / splits;
   __shared__ __align__(16) uint2 weights[2][kTileN][4];
   __shared__ unsigned codes[8][8];
-  __shared__ int tile_result[8][kPartialWidth];
+  __shared__ int tile_result[8][kStatsWidth];
+  __shared__ int output_sums[kLayerNorm ? 8 : 1];
   __shared__ float scales[8], inverse_scales[8], output_factor[8];
   __shared__ bool last;
 
@@ -133,6 +148,7 @@ __global__ void fused_int4(
   __syncthreads();
 
   int result[2][4]{};
+  int local_sum = 0;
   for (int tile = begin; tile < end; ++tile) {
     const int buffer = (tile - begin) % 2;
     if (tile + 1 < end) copy_weights(weights[buffer ^ 1], weight, tile + 1, width, first);
@@ -172,6 +188,7 @@ __global__ void fused_int4(
     const uint2 a = row < batch ? make_uint2(codes[row][chunk], codes[row][chunk + 4]) : uint2{};
     if (warp == kWeightWarps) {
       mma_s4(result[0], a, a);
+      if constexpr (kLayerNorm) local_sum += sum_nibbles(a.x) + sum_nibbles(a.y);
     } else {
       mma_s4(result[0], a, weights[buffer][warp * 16 + row][chunk]);
       mma_s4(result[1], a, weights[buffer][warp * 16 + 8 + row][chunk]);
@@ -181,6 +198,12 @@ __global__ void fused_int4(
 
   const int row = lane / 4;
   const int column = 2 * (lane % 4);
+  if constexpr (kLayerNorm) {
+    if (warp == kWeightWarps) {
+      const int row_sum = __reduce_add_sync(0xfu << (row * 4), local_sum);
+      if (column == 0 && row < batch) tile_result[row][kTileN + 1] = row_sum;
+    }
+  }
   if (row < batch) {
     if (warp == kWeightWarps) {
       if (column == (row & ~1)) tile_result[row][kTileN] = result[0][row % 2];
@@ -194,9 +217,9 @@ __global__ void fused_int4(
   }
   __syncthreads();
   if (splits > 1) {
-    int* slice_out = partial + (stripe * splits + slice) * batch * kPartialWidth;
-    for (int i = threadIdx.x; i < batch * kPartialWidth; i += kThreads) {
-      slice_out[i] = tile_result[i / kPartialWidth][i % kPartialWidth];
+    int* slice_out = partial + (stripe * splits + slice) * batch * kStatsWidth;
+    for (int i = threadIdx.x; i < batch * kStatsWidth; i += kThreads) {
+      slice_out[i] = tile_result[i / kStatsWidth][i % kStatsWidth];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -210,16 +233,23 @@ __global__ void fused_int4(
 
   const auto reduce = [&](int token, int col) {
     if (splits == 1) return tile_result[token][col];
-    const int* ptr = partial + ((stripe * splits * batch + token) * kPartialWidth + col);
+    const int* ptr = partial + ((stripe * splits * batch + token) * kStatsWidth + col);
     int value = 0;
-    for (int part = 0; part < splits; ++part) value += ptr[part * batch * kPartialWidth];
+    for (int part = 0; part < splits; ++part) value += ptr[part * batch * kStatsWidth];
     return value;
   };
   if (threadIdx.x < batch) {
     const int token = threadIdx.x;
     const int sum = reduce(token, kTileN);
-    output_factor[token] = sum == 0 ? 0.0f
-        : 1.0f / hypotf(sqrtf(static_cast<float>(sum) / hidden), sqrtf(eps) / scales[token]);
+    if constexpr (kLayerNorm) {
+      const int row_sum = reduce(token, kTileN + 1);
+      output_factor[token] = quantized_layernorm_factor(row_sum, sum, hidden, scales[token], eps);
+      output_sums[token] = row_sum;
+      if (sums && stripe == 0) sums[token] = row_sum;
+    } else {
+      output_factor[token] = sum == 0 ? 0.0f
+          : 1.0f / hypotf(sqrtf(static_cast<float>(sum) / hidden), sqrtf(eps) / scales[token]);
+    }
     if (squares && stripe == 0) squares[token] = sum;
   }
   __syncthreads();
@@ -229,8 +259,14 @@ __global__ void fused_int4(
     const int n = first + col;
     if (n < width) {
       const int dot = reduce(token, col);
-      out[token * width + n] = from_float<T>(
-          (float(dot) * output_factor[token]) * weight_scale[per_channel ? n : 0]);
+      const float sw = weight_scale[per_channel ? n : 0];
+      if constexpr (kLayerNorm) {
+        const float centered = centered_integer_dot(dot, output_sums[token], weight_sums[n], hidden);
+        out[token * width + n] = from_float<T>(
+            fmaf(centered * output_factor[token], sw, bias ? bias[n] : 0.0f));
+      } else {
+        out[token * width + n] = from_float<T>((float(dot) * output_factor[token]) * sw);
+      }
       if (dots) dots[token * width + n] = dot;
     }
   }
@@ -242,13 +278,15 @@ void launch_w4a4(
     const at::Tensor& x, const at::Tensor& weight, const at::Tensor& scale,
     const at::Tensor& residual, float eps, int splits, const at::Tensor& partial,
     const at::Tensor& counters, at::Tensor& out, at::Tensor& summed,
-    at::Tensor& dots, at::Tensor& squares) {
+    at::Tensor& dots, at::Tensor& squares, const at::Tensor& weight_sums,
+    const at::Tensor& bias, at::Tensor* sums) {
   dim3 grid((weight.size(1) + kTileN - 1) / kTileN, splits);
   const auto stream = at::cuda::getCurrentCUDAStream();
-  const auto launch = [&](auto element, auto skip, auto fast) {
+  const auto launch = [&](auto element, auto skip, auto fast, auto center) {
     using T = decltype(element);
     constexpr bool kResidual = decltype(skip)::value;
-    fused_int4<T, kResidual, decltype(fast)::value><<<grid, kThreads, 0, stream>>>(
+    fused_int4<T, kResidual, decltype(fast)::value, decltype(center)::value>
+        <<<grid, kThreads, 0, stream>>>(
         static_cast<const T*>(x.const_data_ptr()),
         kResidual ? static_cast<const T*>(residual.const_data_ptr()) : nullptr,
         reinterpret_cast<const uint2*>(weight.const_data_ptr<int>()), scale.const_data_ptr<float>(),
@@ -257,12 +295,19 @@ void launch_w4a4(
         counters.defined() ? counters.data_ptr<int>() : nullptr,
         static_cast<T*>(out.data_ptr()), kResidual ? static_cast<T*>(summed.data_ptr()) : nullptr,
         dots.defined() ? dots.data_ptr<int>() : nullptr,
-        squares.defined() ? squares.data_ptr<int>() : nullptr);
+        squares.defined() ? squares.data_ptr<int>() : nullptr,
+        weight_sums.defined() ? weight_sums.const_data_ptr<int>() : nullptr,
+        bias.defined() ? bias.const_data_ptr<float>() : nullptr,
+        sums && sums->defined() ? sums->data_ptr<int>() : nullptr);
   };
   const auto dispatch = [&](auto element) {
     const auto schedule = [&](auto skip) {
-      if (weight.size(1) >= 8192) launch(element, skip, std::true_type{});
-      else launch(element, skip, std::false_type{});
+      const auto quant = [&](auto fast) {
+        if (weight_sums.defined()) launch(element, skip, fast, std::true_type{});
+        else launch(element, skip, fast, std::false_type{});
+      };
+      if (weight.size(1) >= 8192) quant(std::true_type{});
+      else quant(std::false_type{});
     };
     if (residual.defined()) schedule(std::true_type{});
     else schedule(std::false_type{});

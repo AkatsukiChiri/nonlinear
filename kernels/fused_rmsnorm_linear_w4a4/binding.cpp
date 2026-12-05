@@ -16,7 +16,9 @@ std::vector<at::Tensor> forward(
     const at::Tensor& x, const at::Tensor& weight, const at::Tensor& scale,
     const c10::optional<at::Tensor>& residual, double epsilon, int64_t splits,
     const c10::optional<at::Tensor>& supplied_partial,
-    const c10::optional<at::Tensor>& supplied_counters, bool debug) {
+    const c10::optional<at::Tensor>& supplied_counters, bool debug,
+    const c10::optional<at::Tensor>& weight_sums,
+    const c10::optional<at::Tensor>& bias) {
   TORCH_CHECK(x.is_cuda() && x.is_contiguous() &&
               (x.dim() == 2 || (x.dim() == 3 && x.size(1) == 1)),
               "x must be contiguous CUDA [Batch, HiddenDim] or [Batch, 1, HiddenDim]");
@@ -40,6 +42,16 @@ std::vector<at::Tensor> forward(
   TORCH_CHECK(scale.scalar_type() == at::kFloat &&
               (scale.numel() == 1 || scale.numel() == width),
               "expected a scalar or one FP32 weight scale per output");
+  if (weight_sums) {
+    check_tensor(*weight_sums, x, "LayerNorm weight sums");
+    TORCH_CHECK(weight_sums->scalar_type() == at::kInt && weight_sums->numel() == width,
+                "expected one INT32 sum of weight codes per output");
+  }
+  if (bias) {
+    check_tensor(*bias, x, "LayerNorm bias");
+    TORCH_CHECK(weight_sums && bias->scalar_type() == at::kFloat && bias->numel() == width,
+                "expected one FP32 affine offset per output for LayerNorm");
+  }
   if (residual) {
     check_tensor(*residual, x, "residual");
     TORCH_CHECK(residual->sizes() == x.sizes() && residual->scalar_type() == x.scalar_type(),
@@ -56,7 +68,7 @@ std::vector<at::Tensor> forward(
   TORCH_CHECK(at::cuda::getCurrentDeviceProperties()->major >= 8, "requires SM80 or later");
   const auto options = x.options().dtype(at::kInt);
   const int64_t stripes = (width + kW4A4OutputTile - 1) / kW4A4OutputTile;
-  const int64_t partial_width = kW4A4OutputTile + 1;
+  const int64_t partial_width = kW4A4OutputTile + (weight_sums ? 2 : 1);
   const std::vector<int64_t> scratch_shape{stripes, splits, batch, partial_width};
   TORCH_CHECK(stripes * splits * batch * partial_width <= std::numeric_limits<int>::max(),
               "workspace exceeds kernel indexing range");
@@ -78,16 +90,27 @@ std::vector<at::Tensor> forward(
   auto summed = residual ? at::empty_like(x) : at::Tensor();
   auto dots = debug ? at::empty({batch, width}, options) : at::Tensor();
   auto squares = debug ? at::empty({batch}, options) : at::Tensor();
+  auto sums = debug && weight_sums ? at::empty({batch}, options) : at::Tensor();
   launch_w4a4(x, weight, scale, residual.value_or(at::Tensor()), eps, splits,
-              partial, counters, out, summed, dots, squares);
-  if (residual) return debug ? std::vector<at::Tensor>{out, summed, dots, squares}
-                             : std::vector<at::Tensor>{out, summed};
-  return debug ? std::vector<at::Tensor>{out, dots, squares} : std::vector<at::Tensor>{out};
+              partial, counters, out, summed, dots, squares,
+              weight_sums.value_or(at::Tensor()), bias.value_or(at::Tensor()), &sums);
+  std::vector<at::Tensor> result{out};
+  if (residual) result.push_back(summed);
+  if (debug) {
+    result.push_back(dots);
+    result.push_back(squares);
+    if (weight_sums) result.push_back(sums);
+  }
+  return result;
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("forward", &forward);
+  namespace py = pybind11;
+  m.def("forward", &forward, py::arg("x"), py::arg("weight"), py::arg("scale"),
+        py::arg("residual"), py::arg("epsilon"), py::arg("splits"), py::arg("partial"),
+        py::arg("counters"), py::arg("debug"), py::arg("weight_sums") = py::none(),
+        py::arg("bias") = py::none());
   m.attr("output_tile") = kW4A4OutputTile;
 }

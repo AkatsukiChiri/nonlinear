@@ -29,7 +29,7 @@ from layers.fused_rmsnorm_linear_w4a4 import fused_w4a4, make_workspace, pack_we
 
 
 def make_humming(
-    codes: torch.Tensor, scales: torch.Tensor,
+    codes: torch.Tensor, scales: torch.Tensor, bias: torch.Tensor | None = None,
 ) -> tuple[CompressedTensorsWNA4Int, torch.nn.Module]:
     """Load [OutDim, HiddenDim] codes using the compressed-tensors pack format."""
     width, hidden = codes.shape
@@ -38,6 +38,9 @@ def make_humming(
     )
     scheme = CompressedTensorsWNA4Int(4, "channel", input_quant=quant)
     layer = torch.nn.Module()
+    if bias is not None:
+        layer.has_bias = True
+        layer.register_parameter("bias", torch.nn.Parameter(bias, requires_grad=False))
     with torch.device(codes.device):
         scheme.create_weights(
             layer, width, hidden, [width], hidden, torch.float16, lambda *_: None,

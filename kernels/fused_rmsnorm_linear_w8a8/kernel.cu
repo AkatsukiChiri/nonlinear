@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "launch.h"
+#include "../layernorm/quantized_epilogue.cuh"
 
 namespace {
 
@@ -234,7 +235,7 @@ __device__ void mma_s8(int (&c)[4], unsigned a0, unsigned a2, unsigned b0, unsig
 }
 
 template <typename T, bool kPrequantized, bool kPacked, int kBatch, bool kCompact,
-          bool kWarpPrivate, bool kResidual>
+          bool kWarpPrivate, bool kResidual, bool kLayerNorm>
 __global__ void fused_w8a8_kernel(
     const void* __restrict__ input, const signed char* __restrict__ weight,
     const float* __restrict__ weight_scale, const float* __restrict__ activation_scale,
@@ -243,7 +244,9 @@ __global__ void fused_w8a8_kernel(
     int* __restrict__ partial, int* __restrict__ counters,
     T* __restrict__ output, int* __restrict__ projection, int* __restrict__ squares,
     const int* __restrict__ weight_offsets, unsigned weight_size,
-    const T* __restrict__ residual, T* __restrict__ residual_out) {
+    const T* __restrict__ residual, T* __restrict__ residual_out,
+    const int* __restrict__ weight_sums, int* __restrict__ sums) {
+  constexpr int kStatsWidth = kPartialWidth + int(kLayerNorm);
   constexpr int kStride = kPacked ? 16 : 32;
   constexpr int kActivationRows = kCompact ? 8 : kMma;
   const int batch = kBatch == 0 ? runtime_batch : kBatch;
@@ -256,6 +259,8 @@ __global__ void fused_w8a8_kernel(
   __shared__ float scales[8];
   __shared__ float inverse_scales[kPacked && !kPrequantized ? 8 : 1];
   __shared__ float output_factor[8];
+  __shared__ int local_row_sums[kLayerNorm ? 8 : 1];
+  __shared__ int output_sums[kLayerNorm ? 8 : 1];
   __shared__ bool last;
   extern __shared__ __align__(16) signed char block_codes[];
 
@@ -371,6 +376,7 @@ __global__ void fused_w8a8_kernel(
   wmma::fragment<wmma::accumulator, kMma, kMma, kMma, int> accumulator;
   wmma::fill_fragment(accumulator, 0);
   int compact_acc[2][4]{};
+  int local_sum = 0;
   for (int tile = tile_start; tile < tile_end; ++tile) {
     const int base = tile * kW8KTile;
     const int buffer = kPacked ? (tile - tile_start) % 2 : 0;
@@ -434,6 +440,15 @@ __global__ void fused_w8a8_kernel(
     }
     if constexpr (kWarpPrivate) __syncwarp();
     else __syncthreads();
+    if constexpr (kLayerNorm) {
+      if (warp == kWeightWarps) {
+#pragma unroll
+        for (int stage = 0; stage < kStages; ++stage) {
+          const int bytes = static_cast<int>(load_code_word(a[stage][lane / 4], lane % 4));
+          local_sum = __dp4a(bytes, 0x01010101, local_sum);
+        }
+      }
+    }
     if constexpr (kCompact) {
       const int row = lane / 4;
       const int chunk = lane % 4;
@@ -487,16 +502,27 @@ __global__ void fused_w8a8_kernel(
   } else {
     wmma::store_matrix_sync(accumulators[warp], accumulator, kMma, wmma::mem_row_major);
   }
+  if constexpr (kLayerNorm) {
+    if (warp == kWeightWarps) {
+      const int row = lane / 4;
+      const int row_sum = __reduce_add_sync(0xfu << (row * 4), local_sum);
+      if (lane % 4 == 0 && row < batch) local_row_sums[row] = row_sum;
+    }
+  }
   __syncthreads();
 
+  const auto local_value = [&](int row, int column) {
+    if constexpr (kLayerNorm) {
+      if (column == kW8OutputTile + 1) return local_row_sums[row];
+    }
+    return column == kW8OutputTile
+        ? accumulators[kWeightWarps][row * kMma + row]
+        : accumulators[column / kMma][row * kMma + column % kMma];
+  };
   if (splits > 1) {
-    int* destination = partial + (stripe * splits + split) * batch * kPartialWidth;
-    for (int index = threadIdx.x; index < batch * kPartialWidth; index += kThreads) {
-      const int row = index / kPartialWidth;
-      const int column = index % kPartialWidth;
-      destination[index] = column == kW8OutputTile
-          ? accumulators[kWeightWarps][row * kMma + row]
-          : accumulators[column / kMma][row * kMma + column % kMma];
+    int* destination = partial + (stripe * splits + split) * batch * kStatsWidth;
+    for (int index = threadIdx.x; index < batch * kStatsWidth; index += kThreads) {
+      destination[index] = local_value(index / kStatsWidth, index % kStatsWidth);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -510,22 +536,25 @@ __global__ void fused_w8a8_kernel(
   }
 
   const auto reduced_value = [&](int row, int column) {
-    if (splits == 1) {
-      return column == kW8OutputTile
-          ? accumulators[kWeightWarps][row * kMma + row]
-          : accumulators[column / kMma][row * kMma + column % kMma];
-    }
+    if (splits == 1) return local_value(row, column);
     int value = 0;
-    const int* source = partial + (stripe * splits * batch + row) * kPartialWidth + column;
-    for (int part = 0; part < splits; ++part) value += source[part * batch * kPartialWidth];
+    const int* source = partial + (stripe * splits * batch + row) * kStatsWidth + column;
+    for (int part = 0; part < splits; ++part) value += source[part * batch * kStatsWidth];
     return value;
   };
   if (threadIdx.x < batch) {
     const int sum = reduced_value(threadIdx.x, kW8OutputTile);
     const float scale = scales[threadIdx.x];
-    const float integer_rms = sqrtf(static_cast<float>(sum) / hidden);
-    output_factor[threadIdx.x] = sum == 0 ? 0.0f
-        : 1.0f / hypotf(integer_rms, sqrtf(eps) / scale);
+    if constexpr (kLayerNorm) {
+      const int row_sum = reduced_value(threadIdx.x, kW8OutputTile + 1);
+      output_sums[threadIdx.x] = row_sum;
+      output_factor[threadIdx.x] = quantized_layernorm_factor(row_sum, sum, hidden, scale, eps);
+      if (sums && stripe == 0) sums[threadIdx.x] = row_sum;
+    } else {
+      const float integer_rms = sqrtf(static_cast<float>(sum) / hidden);
+      output_factor[threadIdx.x] = sum == 0 ? 0.0f
+          : 1.0f / hypotf(integer_rms, sqrtf(eps) / scale);
+    }
     if (squares && stripe == 0) squares[threadIdx.x] = sum;
   }
   __syncthreads();
@@ -535,7 +564,11 @@ __global__ void fused_w8a8_kernel(
     const int n = column_start + column;
     if (n < width) {
       const int dot = reduced_value(row, column);
-      const float normalized_dot = float(dot) * output_factor[row];
+      float centered = static_cast<float>(dot);
+      if constexpr (kLayerNorm) {
+        centered = centered_integer_dot(dot, output_sums[row], weight_sums[n], hidden);
+      }
+      const float normalized_dot = centered * output_factor[row];
       output[row * width + n] = from_float<T>(fmaf(
           normalized_dot, weight_scale[column_scales ? n : 0], bias ? bias[n] : 0.0f));
       if (projection) projection[row * width + n] = dot;
@@ -543,20 +576,23 @@ __global__ void fused_w8a8_kernel(
   }
 }
 
-template <typename T, bool kPrequantized, bool kPacked, bool kCompact, bool kResidual>
+template <typename T, bool kPrequantized, bool kPacked, bool kCompact, bool kResidual,
+          bool kLayerNorm = false>
 void launch_typed(
     const at::Tensor& input, const at::Tensor& weight, const at::Tensor& weight_scale,
     const at::Tensor& activation_scale, const at::Tensor& bias, float eps,
     int splits, const at::Tensor& partial, const at::Tensor& counters,
     at::Tensor& output, at::Tensor& projection, at::Tensor& squares,
-    const at::Tensor& weight_offsets, const at::Tensor& residual, at::Tensor& residual_out) {
+    const at::Tensor& weight_offsets, const at::Tensor& residual, at::Tensor& residual_out,
+    const at::Tensor& weight_sums = {}, at::Tensor* sums = nullptr) {
   const int width = output.size(-1);
   dim3 grid((width + kW8OutputTile - 1) / kW8OutputTile, splits);
   const auto stream = at::cuda::getCurrentCUDAStream();
   const auto launch = [&](auto batch, auto warp_private, int shared_bytes) {
     constexpr int kBatch = decltype(batch)::value;
     constexpr bool kWarpPrivate = decltype(warp_private)::value;
-    fused_w8a8_kernel<T, kPrequantized, kPacked, kBatch, kCompact, kWarpPrivate, kResidual>
+    fused_w8a8_kernel<T, kPrequantized, kPacked, kBatch, kCompact, kWarpPrivate, kResidual,
+                      kLayerNorm>
         <<<grid, kThreads, shared_bytes, stream>>>(
             input.const_data_ptr(), weight.const_data_ptr<int8_t>(),
             weight_scale.const_data_ptr<float>(),
@@ -571,7 +607,9 @@ void launch_typed(
             kCompact ? weight_offsets.const_data_ptr<int>() : nullptr,
             kCompact ? weight.numel() : 0,
             kResidual ? static_cast<const T*>(residual.const_data_ptr()) : nullptr,
-            kResidual ? static_cast<T*>(residual_out.data_ptr()) : nullptr);
+            kResidual ? static_cast<T*>(residual_out.data_ptr()) : nullptr,
+            kLayerNorm ? weight_sums.const_data_ptr<int>() : nullptr,
+            sums && sums->defined() ? sums->data_ptr<int>() : nullptr);
   };
   const auto select_schedule = [&](auto batch) {
     constexpr int kBatch = decltype(batch)::value;
@@ -585,7 +623,7 @@ void launch_typed(
     }
     launch(batch, std::false_type{}, 0);
   };
-  if constexpr (kPacked && !kPrequantized) {
+  if constexpr (kPacked && !kPrequantized && !kLayerNorm) {
     switch (input.size(0)) {
       case 1: select_schedule(std::integral_constant<int, 1>{}); break;
       case 2: select_schedule(std::integral_constant<int, 2>{}); break;
@@ -631,7 +669,8 @@ void launch_fused_w8a8(
     const at::Tensor& activation_scale, const at::Tensor& bias, float eps,
     int splits, const at::Tensor& partial, const at::Tensor& counters,
     at::Tensor& output, at::Tensor& projection, at::Tensor& squares,
-    const at::Tensor& weight_offsets, const at::Tensor& residual, at::Tensor& residual_out) {
+    const at::Tensor& weight_offsets, const at::Tensor& residual, at::Tensor& residual_out,
+    const at::Tensor& weight_sums, at::Tensor* sums) {
   const auto dispatch = [&](auto element) {
     using T = decltype(element);
     const auto launch = [&](auto prequantized, auto packed, auto compact, auto add) {
@@ -649,7 +688,15 @@ void launch_fused_w8a8(
         launch(std::false_type{}, std::false_type{}, std::false_type{}, add);
       }
     };
-    if (input.scalar_type() == at::kChar) {
+    if (weight_sums.defined()) {
+      const auto layernorm = [&](auto add) {
+        launch_typed<T, false, true, false, decltype(add)::value, true>(
+            input, weight, weight_scale, activation_scale, bias, eps, splits, partial, counters,
+            output, projection, squares, weight_offsets, residual, residual_out, weight_sums, sums);
+      };
+      if (residual.defined()) layernorm(std::true_type{});
+      else layernorm(std::false_type{});
+    } else if (input.scalar_type() == at::kChar) {
       if (weight.dim() == 4) {
         launch(std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
       } else {

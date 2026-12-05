@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Protocol
 
 import torch
 
@@ -14,8 +15,21 @@ from benchmark.fused_rmsnorm_linear_w8a8.bench_llama_e2e import run_vllm, summar
 from models.fused_rmsnorm_linear_w4a4.llama_vllm import VllmQuantizedDecode
 
 
+class DecodeAdapter(Protocol):
+    layers: Sequence[torch.nn.Module]
+    fused_layer_calls: int
+
+    def set_batch(self, batch: int) -> None: ...
+
+
+AdapterFactory = Callable[[torch.nn.Module, Path, Literal[4, 8]], DecodeAdapter]
+
+
 @torch.inference_mode()
-def measure(args: argparse.Namespace, prompts: list[list[int]]) -> dict[int, Any]:
+def measure(
+    args: argparse.Namespace, prompts: list[list[int]],
+    adapter_factory: AdapterFactory = VllmQuantizedDecode,
+) -> dict[int, Any]:
     from vllm import LLM
 
     llm = LLM(
@@ -28,12 +42,12 @@ def measure(args: argparse.Namespace, prompts: list[list[int]]) -> dict[int, Any
         max_num_seqs=max(args.batches), kv_cache_memory_bytes=512 * 1024**2,
         generation_config="vllm",
     )
-    adapters: list[VllmQuantizedDecode] = []
+    adapters: list[DecodeAdapter] = []
     precision = f"w{args.bits}a{args.bits}"
     native_key, fused_key = f"vllm_{precision}", f"fused_{precision}"
 
     def install(model: torch.nn.Module) -> None:
-        adapters.append(VllmQuantizedDecode(model, args.model, args.bits))
+        adapters.append(adapter_factory(model, args.model, args.bits))
 
     llm.apply_model(install)
     if len(adapters) != 1:
@@ -87,10 +101,13 @@ def measure(args: argparse.Namespace, prompts: list[list[int]]) -> dict[int, Any
     return outputs
 
 
-def main() -> None:
+def main(
+    adapter_factory: AdapterFactory = VllmQuantizedDecode, *, description: str | None = __doc__,
+    fixed_prefix: Callable[[Path], list[int]] | None = None,
+) -> None:
     from transformers import AutoTokenizer
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--corpus-text", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -110,7 +127,11 @@ def main() -> None:
     ]
     if len(prompts[-1]) != args.prompt_length:
         parser.error("Corpus is too short")
-    results = measure(args, prompts)
+    prefix = fixed_prefix(args.model) if fixed_prefix is not None else []
+    if prefix:
+        prompts = [prefix + prompt for prompt in prompts]
+        args.prompt_length += len(prefix)
+    results = measure(args, prompts, adapter_factory)
     with args.output.open("x") as report:
         json.dump({
             "model": str(args.model), "device": torch.cuda.get_device_name(),
@@ -118,6 +139,7 @@ def main() -> None:
             "cuda_graph": False, "prompt_length": args.prompt_length,
             "output_tokens": args.tokens, "repeats": args.repeats, "bits": args.bits,
             "prompts": prompts, "results": results,
+            **({"fixed_prefix": prefix} if prefix else {}),
         }, report, indent=2)
         report.write("\n")
 
