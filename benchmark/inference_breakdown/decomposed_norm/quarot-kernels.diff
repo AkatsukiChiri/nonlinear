@@ -1,0 +1,898 @@
+diff --git a/quarot/kernels/bindings.cpp b/quarot/kernels/bindings.cpp
+index d48a18c..927db54 100644
+--- a/quarot/kernels/bindings.cpp
++++ b/quarot/kernels/bindings.cpp
+@@ -24,6 +24,80 @@ torch::Tensor matmul(const torch::Tensor &A, const torch::Tensor &B)
+     return C;
+ }
+ 
++torch::Tensor matmul_groupwise(
++    const torch::Tensor &A, const torch::Tensor &B,
++    const torch::Tensor &scale_a, const torch::Tensor &scale_b,
++    int64_t group_size)
++{
++  torch::checkAllContiguous("matmul_groupwise", {
++      {A, "A", 0}, {B, "B", 1}, {scale_a, "scale_a", 2},
++      {scale_b, "scale_b", 3}});
++  torch::checkDeviceType("matmul_groupwise", {A, B, scale_a, scale_b},
++                         at::DeviceType::CUDA);
++  torch::checkAllSameGPU("matmul_groupwise", {
++      {A, "A", 0}, {B, "B", 1}, {scale_a, "scale_a", 2},
++      {scale_b, "scale_b", 3}});
++
++  TORCH_CHECK(A.scalar_type() == torch::kUInt8 && B.scalar_type() == torch::kUInt8,
++              "A and B must contain packed INT4 values in uint8 tensors");
++  TORCH_CHECK(scale_a.scalar_type() == torch::kFloat16 &&
++              scale_b.scalar_type() == torch::kFloat16,
++              "group scales must be float16");
++  TORCH_CHECK(A.dim() == 2 && B.dim() == 2 &&
++              scale_a.dim() == 2 && scale_b.dim() == 2,
++              "all matmul_groupwise inputs must be 2D");
++
++  uint32_t M = static_cast<uint32_t>(A.size(0));
++  uint32_t N = static_cast<uint32_t>(B.size(0));
++  uint32_t K = static_cast<uint32_t>(A.size(1) * kElementsPerVector);
++  TORCH_CHECK(B.size(1) == A.size(1), "A and B must have the same K dimension");
++  TORCH_CHECK(group_size > 0 && K % group_size == 0,
++              "K must be divisible by group_size");
++  uint32_t num_groups = K / static_cast<uint32_t>(group_size);
++  TORCH_CHECK(scale_a.size(0) == M && scale_a.size(1) == num_groups,
++              "scale_a must have shape [M, K / group_size]");
++  TORCH_CHECK(scale_b.size(0) == N && scale_b.size(1) == num_groups,
++              "scale_b must have shape [N, K / group_size]");
++
++  auto output = torch::empty({M, N}, torch::dtype(torch::kFloat16).device(A.device()));
++
++  if (group_size == 128) {
++    matmul_groupwise_fused_host(
++        A.data_ptr<Int4Storage>(), B.data_ptr<Int4Storage>(),
++        (half *)scale_a.data_ptr(), (half *)scale_b.data_ptr(), M, N, K,
++        static_cast<uint32_t>(group_size), (half *)output.data_ptr());
++    return output;
++  }
++
++  auto accum = torch::zeros({M, N}, torch::dtype(torch::kFloat32).device(A.device()));
++
++  constexpr int64_t partial_budget_bytes = 128LL * 1024 * 1024;
++  int64_t elements_per_group = static_cast<int64_t>(M) * N;
++  int64_t groups_per_chunk = std::max<int64_t>(
++      1, std::min<int64_t>(num_groups,
++          partial_budget_bytes / (elements_per_group * sizeof(int32_t))));
++  auto partial = torch::empty(
++      {groups_per_chunk, M, N}, torch::dtype(torch::kInt32).device(A.device()));
++
++  for (uint32_t group_start = 0; group_start < num_groups;
++       group_start += groups_per_chunk) {
++    uint32_t group_count = std::min<uint32_t>(
++        static_cast<uint32_t>(groups_per_chunk), num_groups - group_start);
++    matmul_groupwise_batched_host(
++        A.data_ptr<Int4Storage>(), B.data_ptr<Int4Storage>(), M, N, K,
++        static_cast<uint32_t>(group_size), group_start, group_count,
++        partial.data_ptr<int32_t>());
++    groupwise_scale_accumulate_host(
++        partial.data_ptr<int32_t>(), (half *)scale_a.data_ptr(),
++        (half *)scale_b.data_ptr(), accum.data_ptr<float>(), M, N, num_groups,
++        group_start, group_count);
++  }
++  groupwise_cast_f16_host(
++      accum.data_ptr<float>(), (half *)output.data_ptr(),
++      static_cast<uint64_t>(M) * N);
++  return output;
++}
++
+ torch::Tensor sym_quant(const torch::Tensor &x, const torch::Tensor &scale)
+ {
+     torch::checkAllContiguous("sym_quant", {{x,     "x",     0},
+@@ -43,6 +117,28 @@ torch::Tensor sym_quant(const torch::Tensor &x, const torch::Tensor &scale)
+     return q;
+ }
+ 
++std::vector<torch::Tensor> sym_quant_groupwise(
++    const torch::Tensor &x, int64_t group_size, double clip_ratio)
++{
++    torch::checkAllContiguous("sym_quant_groupwise", {{x, "x", 0}});
++    torch::checkDeviceType("sym_quant_groupwise", {x}, at::DeviceType::CUDA);
++    TORCH_CHECK(x.scalar_type() == torch::kFloat16 && x.dim() == 2,
++                "x must be a contiguous 2D float16 CUDA tensor");
++    uint32_t rows = static_cast<uint32_t>(x.size(0));
++    uint32_t cols = static_cast<uint32_t>(x.size(1));
++    TORCH_CHECK(group_size == 128 && cols % group_size == 0,
++                "fused activation quantizer requires group_size=128");
++    auto q = torch::empty({rows, cols / 2},
++                          torch::dtype(torch::kUInt8).device(x.device()));
++    auto scales = torch::empty({rows, cols / group_size},
++                               torch::dtype(torch::kFloat16).device(x.device()));
++    sym_quant_groupwise_host(
++        (half *)x.data_ptr(), rows, cols, static_cast<uint32_t>(group_size),
++        static_cast<float>(clip_ratio), q.data_ptr<Int4Storage>(),
++        (half *)scales.data_ptr());
++    return {q, scales};
++}
++
+ 
+ torch::Tensor sym_dequant(const torch::Tensor &q,
+                                      const torch::Tensor &scale_row,
+@@ -145,14 +241,24 @@ void batch_decode_i4(torch::Tensor o, torch::Tensor q, torch::Tensor kv_data,
+   CHECK_SHAPE(o, q);
+   CHECK_EQ(kv_indptr.size(0), batch_size + 1);
+   CHECK_EQ(last_page_offset.size(0), batch_size);
+-  CHECK_EQ(head_dim, 128);
+-
+-  FlashInferBatchDecodeKernel_i4<128>(
+-      (nv_half *)o.data_ptr(), (nv_half *)q.data_ptr(),
+-      (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
+-      kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
+-      last_page_offset.data_ptr<int32_t>(), num_layers, layer_idx, num_heads,
+-      page_size, batch_size);
++
++  if (head_dim == 128) {
++    FlashInferBatchDecodeKernel_i4<128>(
++        (nv_half *)o.data_ptr(), (nv_half *)q.data_ptr(),
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else if (head_dim == 512) {
++    FlashInferBatchDecodeKernel_i4<512>(
++        (nv_half *)o.data_ptr(), (nv_half *)q.data_ptr(),
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else {
++    TORCH_CHECK(false, "Unsupported head_dim: ", head_dim, ". Supported values: 128, 512");
++  }
+ }
+ 
+ void init_kv_i4(torch::Tensor kv_data, torch::Tensor kv_param,
+@@ -189,15 +295,26 @@ void init_kv_i4(torch::Tensor kv_data, torch::Tensor kv_param,
+   int batch_size = static_cast<int>(last_page_offset.size(0));
+   CHECK_EQ(kv_indptr.size(0), batch_size + 1);
+   CHECK_EQ(seqlen_indptr.size(0), batch_size + 1);
+-  CHECK_EQ(head_dim, 128);
+-
+-  FlashInferInitKvKernel_i4<128>(
+-      (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
+-      kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
+-      last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
+-      (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
+-      (nv_half2 *)v_param.data_ptr(), seqlen_indptr.data_ptr<int32_t>(),
+-      num_layers, layer_idx, num_heads, page_size, batch_size);
++
++  if (head_dim == 128) {
++    FlashInferInitKvKernel_i4<128>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), seqlen_indptr.data_ptr<int32_t>(),
++        num_layers, layer_idx, num_heads, page_size, batch_size);
++  } else if (head_dim == 512) {
++    FlashInferInitKvKernel_i4<512>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), seqlen_indptr.data_ptr<int32_t>(),
++        num_layers, layer_idx, num_heads, page_size, batch_size);
++  } else {
++    TORCH_CHECK(false, "Unsupported head_dim: ", head_dim, ". Supported values: 128, 512");
++  }
+ }
+ 
+ void append_kv_i4(torch::Tensor kv_data, torch::Tensor kv_param,
+@@ -233,15 +350,26 @@ void append_kv_i4(torch::Tensor kv_data, torch::Tensor kv_param,
+   CHECK_EQ(kv_indptr.size(0), batch_size + 1);
+   CHECK_EQ(last_page_offset.size(0), batch_size);
+   CHECK_SHAPE(k, v);
+-  CHECK_EQ(head_dim, 128);
+-
+-  FlashInferAppendKvKernel_i4<128>(
+-      (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
+-      kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
+-      last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
+-      (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
+-      (nv_half2 *)v_param.data_ptr(), num_layers, layer_idx, num_heads,
+-      page_size, batch_size);
++
++  if (head_dim == 128) {
++    FlashInferAppendKvKernel_i4<128>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else if (head_dim == 512) {
++    FlashInferAppendKvKernel_i4<512>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else {
++    TORCH_CHECK(false, "Unsupported head_dim: ", head_dim, ". Supported values: 128, 512");
++  }
+ }
+ 
+ void batch_decode_f16(torch::Tensor o, torch::Tensor q, torch::Tensor kv_data,
+@@ -274,14 +402,24 @@ void batch_decode_f16(torch::Tensor o, torch::Tensor q, torch::Tensor kv_data,
+   CHECK_SHAPE(o, q);
+   CHECK_EQ(kv_indptr.size(0), batch_size + 1);
+   CHECK_EQ(last_page_offset.size(0), batch_size);
+-  CHECK_EQ(head_dim, 128);
+-
+-  FlashInferBatchDecodeKernel_f16<128>(
+-      (nv_half *)o.data_ptr(), (nv_half *)q.data_ptr(),
+-      (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
+-      kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
+-      last_page_offset.data_ptr<int32_t>(), num_layers, layer_idx, num_heads,
+-      page_size, batch_size);
++
++  if (head_dim == 128) {
++    FlashInferBatchDecodeKernel_f16<128>(
++        (nv_half *)o.data_ptr(), (nv_half *)q.data_ptr(),
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else if (head_dim == 512) {
++    FlashInferBatchDecodeKernel_f16<512>(
++        (nv_half *)o.data_ptr(), (nv_half *)q.data_ptr(),
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else {
++    TORCH_CHECK(false, "Unsupported head_dim: ", head_dim, ". Supported values: 128, 512");
++  }
+ }
+ 
+ void init_kv_f16(torch::Tensor kv_data, torch::Tensor kv_param,
+@@ -318,15 +456,26 @@ void init_kv_f16(torch::Tensor kv_data, torch::Tensor kv_param,
+   int batch_size = static_cast<int>(last_page_offset.size(0));
+   CHECK_EQ(kv_indptr.size(0), batch_size + 1);
+   CHECK_EQ(seqlen_indptr.size(0), batch_size + 1);
+-  CHECK_EQ(head_dim, 128);
+-
+-  FlashInferInitKvKernel_f16<128>(
+-      (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
+-      kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
+-      last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
+-      (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
+-      (nv_half2 *)v_param.data_ptr(), seqlen_indptr.data_ptr<int32_t>(),
+-      num_layers, layer_idx, num_heads, page_size, batch_size);
++
++  if (head_dim == 128) {
++    FlashInferInitKvKernel_f16<128>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), seqlen_indptr.data_ptr<int32_t>(),
++        num_layers, layer_idx, num_heads, page_size, batch_size);
++  } else if (head_dim == 512) {
++    FlashInferInitKvKernel_f16<512>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), seqlen_indptr.data_ptr<int32_t>(),
++        num_layers, layer_idx, num_heads, page_size, batch_size);
++  } else {
++    TORCH_CHECK(false, "Unsupported head_dim: ", head_dim, ". Supported values: 128, 512");
++  }
+ }
+ 
+ void append_kv_f16(torch::Tensor kv_data, torch::Tensor kv_param,
+@@ -362,15 +511,26 @@ void append_kv_f16(torch::Tensor kv_data, torch::Tensor kv_param,
+   CHECK_EQ(kv_indptr.size(0), batch_size + 1);
+   CHECK_EQ(last_page_offset.size(0), batch_size);
+   CHECK_SHAPE(k, v);
+-  CHECK_EQ(head_dim, 128);
+-
+-  FlashInferAppendKvKernel_f16<128>(
+-      (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
+-      kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
+-      last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
+-      (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
+-      (nv_half2 *)v_param.data_ptr(), num_layers, layer_idx, num_heads,
+-      page_size, batch_size);
++
++  if (head_dim == 128) {
++    FlashInferAppendKvKernel_f16<128>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else if (head_dim == 512) {
++    FlashInferAppendKvKernel_f16<512>(
++        (void *)kv_data.data_ptr(), (nv_half2 *)kv_param.data_ptr(),
++        kv_indptr.data_ptr<int32_t>(), kv_indicies.data_ptr<int32_t>(),
++        last_page_offset.data_ptr<int32_t>(), (void *)k.data_ptr(),
++        (void *)v.data_ptr(), (nv_half2 *)k_param.data_ptr(),
++        (nv_half2 *)v_param.data_ptr(), num_layers, layer_idx, num_heads,
++        page_size, batch_size);
++  } else {
++    TORCH_CHECK(false, "Unsupported head_dim: ", head_dim, ". Supported values: 128, 512");
++  }
+ }
+ 
+ 
+@@ -390,6 +550,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m
+           "output = int4Unpacking(A) @ int4Unpacking(B)^T",
+           py::arg("A"), py::arg("B"));
+ 
++    m.def("matmul_groupwise", &matmul_groupwise,
++          "Grouped INT4 matmul with FP16 group scales",
++          py::arg("A"), py::arg("B"), py::arg("scale_a"),
++          py::arg("scale_b"), py::arg("group_size"));
++
+     m.def("sym_quant", &sym_quant,
+           "input: (src: torch.Tensor(M x N, FP16, CUDA), scale: "
+           "torch.Tensor(M x 1, FP16, CUDA))"
+@@ -398,6 +563,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m
+           "output = int4Packing(int4Rounding(source / scale)\n",
+           py::arg("x"), py::arg("scale"));
+ 
++    m.def("sym_quant_groupwise", &sym_quant_groupwise,
++          "Fused per-group amax, scale and INT4 packing",
++          py::arg("x"), py::arg("group_size"), py::arg("clip_ratio") = 1.0);
++
+     m.def("sym_dequant", &sym_dequant,
+           "input (x: torch.Tensor(M x N), scale_row: torch.Tensor(M x 1, "
+           "FP16), scale_col: torch.Tensor(1 x N, FP16)"
+diff --git a/quarot/kernels/flashinfer.cu b/quarot/kernels/flashinfer.cu
+index 8e73523..7ae6958 100644
+--- a/quarot/kernels/flashinfer.cu
++++ b/quarot/kernels/flashinfer.cu
+@@ -30,10 +30,11 @@ void FlashInferBatchDecodeKernel_i4(nv_half* o, nv_half* q, void* kv_data,
+   constexpr bool norm_on_the_fly = false;
+   constexpr auto rotary_mode = flashinfer::RotaryMode::kNone;
+   constexpr size_t FoldFactor = 2;
+-  constexpr size_t vec_size = std::max(
+-      static_cast<size_t>(16 / flashinfer::quant::size_of_type<DTypeIn>() /
+-                          FoldFactor),
+-      static_cast<size_t>(head_dim / 32));
++
++  // For int4: vec_bits = vec_size * 16 / FoldFactor, need vec_bits = 128
++  // head_dim=128: vec_size=16 -> vec_bits=128, bdx=8, bdy=16
++  // head_dim=512: vec_size=16 -> vec_bits=128, bdx=32, bdy=4
++  constexpr size_t vec_size = 16;
+   constexpr size_t bdx = head_dim / vec_size;
+   constexpr size_t bdy = 128 / bdx;
+   dim3 nblks(paged_kv.batch_size, paged_kv.num_heads);
+@@ -120,10 +121,9 @@ void FlashInferBatchDecodeKernel_f16(nv_half* o, nv_half* q, void* kv_data,
+   constexpr bool norm_on_the_fly = false;
+   constexpr auto rotary_mode = flashinfer::RotaryMode::kNone;
+   constexpr size_t FoldFactor = 1;
+-  constexpr size_t vec_size = std::max(
+-      static_cast<size_t>(16 / flashinfer::quant::size_of_type<DTypeIn>() /
+-                          FoldFactor),
+-      static_cast<size_t>(head_dim / 32));
++  // For fp16: vec_bits = 2 * vec_size * 8 = 16 * vec_size, need vec_bits = 128
++  // So vec_size must be 8
++  constexpr size_t vec_size = 8;
+   constexpr size_t bdx = head_dim / vec_size;
+   constexpr size_t bdy = 128 / bdx;
+   dim3 nblks(paged_kv.batch_size, paged_kv.num_heads);
+@@ -204,6 +204,24 @@ template void FlashInferAppendKvKernel_i4<128>(
+     nv_half2* value_param, int num_layers, int layer_idx, int num_heads,
+     int page_size, int batch_size);
+ 
++template void FlashInferBatchDecodeKernel_i4<512>(
++    nv_half* o, nv_half* q, void* kv_data, nv_half2* kv_param,
++    int32_t* kv_indptr, int32_t* kv_indicies, int32_t* last_page_offset,
++    int num_layers, int layer_idx, int num_heads, int page_size,
++    int batch_size);
++
++template void FlashInferInitKvKernel_i4<512>(
++    void* kv_data, nv_half2* kv_param, int32_t* kv_indptr, int32_t* kv_indicies,
++    int32_t* last_page_offset, void* key, void* value, nv_half2* key_param,
++    nv_half2* value_param, int32_t* seqlen_indptr, int num_layers,
++    int layer_idx, int num_heads, int page_size, int batch_size);
++
++template void FlashInferAppendKvKernel_i4<512>(
++    void* kv_data, nv_half2* kv_param, int32_t* kv_indptr, int32_t* kv_indicies,
++    int32_t* last_page_offset, void* key, void* value, nv_half2* key_param,
++    nv_half2* value_param, int num_layers, int layer_idx, int num_heads,
++    int page_size, int batch_size);
++
+ 
+ template void FlashInferBatchDecodeKernel_f16<128>(
+     nv_half* o, nv_half* q, void* kv_data, nv_half2* kv_param,
+@@ -222,3 +240,21 @@ template void FlashInferAppendKvKernel_f16<128>(
+     int32_t* last_page_offset, void* key, void* value, nv_half2* key_param,
+     nv_half2* value_param, int num_layers, int layer_idx, int num_heads,
+     int page_size, int batch_size);
++
++template void FlashInferBatchDecodeKernel_f16<512>(
++    nv_half* o, nv_half* q, void* kv_data, nv_half2* kv_param,
++    int32_t* kv_indptr, int32_t* kv_indicies, int32_t* last_page_offset,
++    int num_layers, int layer_idx, int num_heads, int page_size,
++    int batch_size);
++
++template void FlashInferInitKvKernel_f16<512>(
++    void* kv_data, nv_half2* kv_param, int32_t* kv_indptr, int32_t* kv_indicies,
++    int32_t* last_page_offset, void* key, void* value, nv_half2* key_param,
++    nv_half2* value_param, int32_t* seqlen_indptr, int num_layers,
++    int layer_idx, int num_heads, int page_size, int batch_size);
++
++template void FlashInferAppendKvKernel_f16<512>(
++    void* kv_data, nv_half2* kv_param, int32_t* kv_indptr, int32_t* kv_indicies,
++    int32_t* last_page_offset, void* key, void* value, nv_half2* key_param,
++    nv_half2* value_param, int num_layers, int layer_idx, int num_heads,
++    int page_size, int batch_size);
+diff --git a/quarot/kernels/gemm.cu b/quarot/kernels/gemm.cu
+index b8f6643..6e7fa72 100644
+--- a/quarot/kernels/gemm.cu
++++ b/quarot/kernels/gemm.cu
+@@ -1,4 +1,10 @@
+ #include <cutlass/gemm/device/gemm.h>
++#include <cutlass/gemm/device/gemm_batched.h>
++#include <cutlass/gemm/threadblock/default_mma_core_sm80.h>
++#include <cutlass/gemm/threadblock/mma_multistage.h>
++#include <cutlass/gemm/threadblock/mma_pipelined.h>
++#include <cutlass/transform/threadblock/predicated_tile_access_iterator.h>
++#include <cutlass/transform/threadblock/predicated_tile_iterator.h>
+ #include <gemm.h>
+ 
+ 
+@@ -44,3 +50,289 @@ void matmul_host(
+            cutlassGetStatusString(status));
+ 
+ }
++
++
++void matmul_groupwise_batched_host(
++        const Int4Storage *A,
++        const Int4Storage *B,
++        uint32_t M,
++        uint32_t N,
++        uint32_t K,
++        uint32_t group_size,
++        uint32_t group_start,
++        uint32_t group_count,
++        int32_t *partial)
++{
++    using Gemm = cutlass::gemm::device::GemmBatched<
++            cutlass::int4b_t,
++            cutlass::layout::RowMajor,
++            cutlass::int4b_t,
++            cutlass::layout::ColumnMajor,
++            int32_t,
++            cutlass::layout::RowMajor,
++            int32_t,
++            cutlass::arch::OpClassTensorOp,
++            cutlass::arch::Sm80>;
++
++    auto const *A_i4 = reinterpret_cast<cutlass::int4b_t const *>(A) +
++                       static_cast<int64_t>(group_start) * group_size;
++    auto const *B_i4 = reinterpret_cast<cutlass::int4b_t const *>(B) +
++                       static_cast<int64_t>(group_start) * group_size;
++
++    Gemm gemm_op;
++    typename Gemm::Arguments arguments{
++            {static_cast<int>(M), static_cast<int>(N), static_cast<int>(group_size)},
++            {A_i4, static_cast<int>(K)},
++            static_cast<int64_t>(group_size),
++            {B_i4, static_cast<int>(K)},
++            static_cast<int64_t>(group_size),
++            {partial, static_cast<int>(N)},
++            static_cast<int64_t>(M) * N,
++            {partial, static_cast<int>(N)},
++            static_cast<int64_t>(M) * N,
++            {1, 0},
++            static_cast<int>(group_count)};
++
++    auto status = gemm_op(arguments);
++    ensure(status == cutlass::Status::kSuccess, cutlassGetStatusString(status));
++}
++
++
++__global__ void groupwise_scale_accumulate_kernel(
++        const int32_t *partial,
++        const half *scale_a,
++        const half *scale_b,
++        float *accum,
++        uint32_t M,
++        uint32_t N,
++        uint32_t num_groups,
++        uint32_t group_start,
++        uint32_t group_count)
++{
++    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    uint64_t count = static_cast<uint64_t>(M) * N;
++    if (idx >= count) {
++        return;
++    }
++
++    uint32_t row = idx / N;
++    uint32_t col = idx % N;
++    float value = 0.0f;
++    for (uint32_t local_group = 0; local_group < group_count; ++local_group) {
++        uint32_t group = group_start + local_group;
++        float a_scale = __half2float(scale_a[static_cast<uint64_t>(row) * num_groups + group]);
++        float b_scale = __half2float(scale_b[static_cast<uint64_t>(col) * num_groups + group]);
++        value += static_cast<float>(partial[static_cast<uint64_t>(local_group) * count + idx]) *
++                 a_scale * b_scale;
++    }
++    accum[idx] += value;
++}
++
++
++void groupwise_scale_accumulate_host(
++        const int32_t *partial,
++        const half *scale_a,
++        const half *scale_b,
++        float *accum,
++        uint32_t M,
++        uint32_t N,
++        uint32_t num_groups,
++        uint32_t group_start,
++        uint32_t group_count)
++{
++    uint64_t count = static_cast<uint64_t>(M) * N;
++    constexpr uint32_t threads = 256;
++    uint32_t blocks = static_cast<uint32_t>((count + threads - 1) / threads);
++    groupwise_scale_accumulate_kernel<<<blocks, threads>>>(
++            partial, scale_a, scale_b, accum, M, N, num_groups,
++            group_start, group_count);
++}
++
++
++__global__ void groupwise_cast_f16_kernel(
++        const float *accum, half *output, uint64_t count)
++{
++    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (idx < count) {
++        output[idx] = __float2half(accum[idx]);
++    }
++}
++
++
++void groupwise_cast_f16_host(const float *accum, half *output, uint64_t count)
++{
++    constexpr uint32_t threads = 256;
++    uint32_t blocks = static_cast<uint32_t>((count + threads - 1) / threads);
++    groupwise_cast_f16_kernel<<<blocks, threads>>>(accum, output, count);
++}
++
++
++namespace {
++
++using FusedThreadblockShape = cutlass::gemm::GemmShape<64, 64, 128>;
++using FusedWarpShape = cutlass::gemm::GemmShape<32, 32, 128>;
++using FusedInstructionShape = cutlass::gemm::GemmShape<16, 8, 64>;
++constexpr int FusedStages = 2;
++
++using FusedMmaCore = typename cutlass::gemm::threadblock::DefaultMmaCore<
++    FusedThreadblockShape, FusedWarpShape, FusedInstructionShape,
++    cutlass::int4b_t, cutlass::layout::RowMajor,
++    cutlass::int4b_t, cutlass::layout::ColumnMajor,
++    int32_t, cutlass::layout::RowMajor,
++    cutlass::arch::OpClassTensorOp, FusedStages>;
++
++using FusedIteratorA = cutlass::transform::threadblock::PredicatedTileIterator<
++    cutlass::MatrixShape<FusedThreadblockShape::kM, FusedThreadblockShape::kK>,
++    cutlass::int4b_t, cutlass::layout::RowMajor, 1,
++    typename FusedMmaCore::IteratorThreadMapA>;
++using FusedIteratorB = cutlass::transform::threadblock::PredicatedTileIterator<
++    cutlass::MatrixShape<FusedThreadblockShape::kK, FusedThreadblockShape::kN>,
++    cutlass::int4b_t, cutlass::layout::ColumnMajor, 0,
++    typename FusedMmaCore::IteratorThreadMapB>;
++using FusedMma = cutlass::gemm::threadblock::MmaPipelined<
++    FusedThreadblockShape, FusedIteratorA, typename FusedMmaCore::SmemIteratorA,
++    FusedIteratorB, typename FusedMmaCore::SmemIteratorB,
++    int32_t, cutlass::layout::RowMajor,
++    typename FusedMmaCore::MmaPolicy>;
++
++union FusedSharedStorage {
++    typename FusedMma::SharedStorage mma;
++};
++
++__global__ void matmul_groupwise_fused_kernel(
++        const cutlass::int4b_t *A,
++        const cutlass::int4b_t *B,
++        const half *scale_a,
++        const half *scale_b,
++        uint32_t M,
++        uint32_t N,
++        uint32_t K,
++        uint32_t num_groups,
++        FusedIteratorA::Params params_a,
++        FusedIteratorB::Params params_b,
++        half *output)
++{
++    __shared__ FusedSharedStorage shared;
++    int thread_id = threadIdx.x;
++    int warp_id = thread_id / 32;
++    int lane_id = thread_id % 32;
++    int tile_m = static_cast<int>(blockIdx.y) * FusedThreadblockShape::kM;
++    int tile_n = static_cast<int>(blockIdx.x) * FusedThreadblockShape::kN;
++
++    constexpr int outputs_per_thread = FusedWarpShape::kM * FusedWarpShape::kN / 32;
++    float result[outputs_per_thread];
++#pragma unroll
++    for (int i = 0; i < outputs_per_thread; ++i) {
++        result[i] = 0.0f;
++    }
++
++    for (uint32_t group = 0; group < num_groups; ++group) {
++        FusedMma mma(shared.mma, thread_id, warp_id, lane_id);
++        cutlass::MatrixCoord offset_a{tile_m, static_cast<int>(group * 128)};
++        cutlass::MatrixCoord offset_b{static_cast<int>(group * 128), tile_n};
++        FusedIteratorA iterator_a(
++            params_a, const_cast<cutlass::int4b_t *>(A),
++            {static_cast<int>(M), static_cast<int>(K)}, thread_id, offset_a);
++        FusedIteratorB iterator_b(
++            params_b, const_cast<cutlass::int4b_t *>(B),
++            {static_cast<int>(K), static_cast<int>(N)}, thread_id, offset_b);
++        typename FusedMma::FragmentC accum;
++        accum.clear();
++        mma(1, accum, iterator_a, iterator_b, accum);
++
++        int warp_row = tile_m + (warp_id % FusedMma::WarpCount::kM) * 32;
++        int warp_col = tile_n + (warp_id / FusedMma::WarpCount::kM) * 32;
++        int quad = lane_id >> 2;
++        int lane_in_quad = lane_id & 3;
++        float a_scales[4];
++        float b_scales[8];
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            int global_row = warp_row + (r / 2) * 16 + (r % 2) * 8 + quad;
++            a_scales[r] = global_row < static_cast<int>(M)
++                ? __half2float(scale_a[
++                    static_cast<uint64_t>(global_row) * num_groups + group])
++                : 0.0f;
++        }
++#pragma unroll
++        for (int c = 0; c < 8; ++c) {
++            int global_col = warp_col + (c / 2) * 8 + lane_in_quad * 2 + (c % 2);
++            b_scales[c] = global_col < static_cast<int>(N)
++                ? __half2float(scale_b[
++                    static_cast<uint64_t>(global_col) * num_groups + group])
++                : 0.0f;
++        }
++        int frag_idx = 0;
++#pragma unroll
++        for (int mma_n = 0; mma_n < 4; ++mma_n) {
++#pragma unroll
++            for (int mma_m = 0; mma_m < 2; ++mma_m) {
++#pragma unroll
++                for (int row = 0; row < 2; ++row) {
++#pragma unroll
++                    for (int col = 0; col < 2; ++col, ++frag_idx) {
++                        int global_row = warp_row + mma_m * 16 + row * 8 + quad;
++                        int global_col = warp_col + mma_n * 8 + lane_in_quad * 2 + col;
++                        if (global_row < static_cast<int>(M) &&
++                            global_col < static_cast<int>(N)) {
++                            result[frag_idx] += static_cast<float>(accum[frag_idx]) *
++                                                a_scales[mma_m * 2 + row] *
++                                                b_scales[mma_n * 2 + col];
++                        }
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    int warp_row = tile_m + (warp_id % FusedMma::WarpCount::kM) * 32;
++    int warp_col = tile_n + (warp_id / FusedMma::WarpCount::kM) * 32;
++    int quad = lane_id >> 2;
++    int lane_in_quad = lane_id & 3;
++    int frag_idx = 0;
++#pragma unroll
++    for (int mma_n = 0; mma_n < 4; ++mma_n) {
++#pragma unroll
++        for (int mma_m = 0; mma_m < 2; ++mma_m) {
++#pragma unroll
++            for (int row = 0; row < 2; ++row) {
++#pragma unroll
++                for (int col = 0; col < 2; ++col, ++frag_idx) {
++                    int global_row = warp_row + mma_m * 16 + row * 8 + quad;
++                    int global_col = warp_col + mma_n * 8 + lane_in_quad * 2 + col;
++                    if (global_row < static_cast<int>(M) &&
++                        global_col < static_cast<int>(N)) {
++                        output[static_cast<uint64_t>(global_row) * N + global_col] =
++                            __float2half(result[frag_idx]);
++                    }
++                }
++            }
++        }
++    }
++}
++
++} // namespace
++
++
++void matmul_groupwise_fused_host(
++        const Int4Storage *A,
++        const Int4Storage *B,
++        const half *scale_a,
++        const half *scale_b,
++        uint32_t M,
++        uint32_t N,
++        uint32_t K,
++        uint32_t group_size,
++        half *output)
++{
++    ensure(group_size == 128, "fused grouped INT4 kernel requires group_size=128");
++    FusedIteratorA::Params params_a{cutlass::layout::RowMajor(K)};
++    FusedIteratorB::Params params_b{cutlass::layout::ColumnMajor(K)};
++    dim3 block(128);
++    dim3 grid(cdiv(N, uint32_t(64)), cdiv(M, uint32_t(64)));
++    matmul_groupwise_fused_kernel<<<grid, block>>>(
++        reinterpret_cast<const cutlass::int4b_t *>(A),
++        reinterpret_cast<const cutlass::int4b_t *>(B), scale_a, scale_b,
++        M, N, K, K / group_size, params_a, params_b, output);
++}
+diff --git a/quarot/kernels/include/common.h b/quarot/kernels/include/common.h
+index 4d24ecb..e839723 100644
+--- a/quarot/kernels/include/common.h
++++ b/quarot/kernels/include/common.h
+@@ -53,5 +53,3 @@ constexpr int qmin = -8;
+ constexpr int qmax = 7;
+ 
+ 
+-
+-
+diff --git a/quarot/kernels/include/gemm.h b/quarot/kernels/include/gemm.h
+index 14bbd55..02ac7d8 100644
+--- a/quarot/kernels/include/gemm.h
++++ b/quarot/kernels/include/gemm.h
+@@ -10,4 +10,46 @@ void matmul_host(
+         uint32_t N,
+         uint32_t K,
+         int32_t *C
+-);
+\ No newline at end of file
++);
++
++void matmul_groupwise_batched_host(
++        const Int4Storage *A,
++        const Int4Storage *B,
++        uint32_t M,
++        uint32_t N,
++        uint32_t K,
++        uint32_t group_size,
++        uint32_t group_start,
++        uint32_t group_count,
++        int32_t *partial
++);
++
++void groupwise_scale_accumulate_host(
++        const int32_t *partial,
++        const half *scale_a,
++        const half *scale_b,
++        float *accum,
++        uint32_t M,
++        uint32_t N,
++        uint32_t num_groups,
++        uint32_t group_start,
++        uint32_t group_count
++);
++
++void groupwise_cast_f16_host(
++        const float *accum,
++        half *output,
++        uint64_t count
++);
++
++void matmul_groupwise_fused_host(
++        const Int4Storage *A,
++        const Int4Storage *B,
++        const half *scale_a,
++        const half *scale_b,
++        uint32_t M,
++        uint32_t N,
++        uint32_t K,
++        uint32_t group_size,
++        half *output
++);
+diff --git a/quarot/kernels/include/quant.h b/quarot/kernels/include/quant.h
+index dc9674f..d29cbdb 100644
+--- a/quarot/kernels/include/quant.h
++++ b/quarot/kernels/include/quant.h
+@@ -12,6 +12,16 @@ void sym_quant_host(
+         Int4Storage *q
+ );
+ 
++void sym_quant_groupwise_host(
++        const half *x,
++        uint32_t rows,
++        uint32_t cols,
++        uint32_t group_size,
++        float clip_ratio,
++        Int4Storage *q,
++        half *scale
++);
++
+ 
+ void sym_dequant_host(
+         const int32_t *q,
+@@ -20,4 +30,4 @@ void sym_dequant_host(
+         uint32_t rows,
+         uint32_t cols,
+         half *x
+-);
+\ No newline at end of file
++);
+diff --git a/quarot/kernels/quant.cu b/quarot/kernels/quant.cu
+index 84399d2..28d3772 100644
+--- a/quarot/kernels/quant.cu
++++ b/quarot/kernels/quant.cu
+@@ -61,6 +61,69 @@ void sym_quant_host(
+ }
+ 
+ 
++__global__ void sym_quant_groupwise_f16_i4_kernel(
++        const half *__restrict__ x,
++        uint32_t cols,
++        uint32_t groups,
++        float clip_ratio,
++        Int4Storage *__restrict__ q,
++        half *__restrict__ scales)
++{
++    uint32_t row = blockIdx.y;
++    uint32_t group = blockIdx.x;
++    uint32_t pair = threadIdx.x;
++    uint64_t base = static_cast<uint64_t>(row) * cols + group * 128;
++    half h0 = x[base + pair * 2];
++    half h1 = x[base + pair * 2 + 1];
++    float v0 = __half2float(h0);
++    float v1 = __half2float(h1);
++    float max_value = fmaxf(fabsf(v0), fabsf(v1));
++
++    for (int offset = 16; offset > 0; offset >>= 1) {
++        max_value = fmaxf(max_value, __shfl_down_sync(0xffffffff, max_value, offset));
++    }
++    __shared__ float warp_max[2];
++    __shared__ half group_scale;
++    if ((threadIdx.x & 31) == 0) {
++        warp_max[threadIdx.x >> 5] = max_value;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        group_scale = __float2half(
++            fmaxf(warp_max[0], warp_max[1]) * (clip_ratio / 7.0f));
++        scales[static_cast<uint64_t>(row) * groups + group] =
++            group_scale;
++    }
++    __syncthreads();
++
++    int q0 = __hgt(group_scale, __float2half(0.0f))
++                 ? clamp(__half2int_rn(__hdiv(h0, group_scale)), qmin, qmax) : 0;
++    int q1 = __hgt(group_scale, __float2half(0.0f))
++                 ? clamp(__half2int_rn(__hdiv(h1, group_scale)), qmin, qmax) : 0;
++    uint8_t packed = static_cast<uint8_t>(q0 & 0xf) |
++                     static_cast<uint8_t>((q1 & 0xf) << 4);
++    reinterpret_cast<uint8_t *>(q)[
++        static_cast<uint64_t>(row) * (cols / 2) + group * 64 + pair] = packed;
++}
++
++
++void sym_quant_groupwise_host(
++        const half *x,
++        uint32_t rows,
++        uint32_t cols,
++        uint32_t group_size,
++        float clip_ratio,
++        Int4Storage *q,
++        half *scale)
++{
++    ensure(group_size == 128, "fused activation quantizer requires group_size=128");
++    dim3 block(64);
++    dim3 grid(cols / group_size, rows);
++    sym_quant_groupwise_f16_i4_kernel<<<grid, block>>>(
++        x, cols, cols / group_size, clip_ratio, q, scale);
++}
++
++
+ __global__ void sym_dequantize_i32_f16_kernel(
+         const int32_t *__restrict__ q,
+         const half *__restrict__ scale_row,
